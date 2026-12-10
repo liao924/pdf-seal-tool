@@ -1,0 +1,792 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""PDF 电子骑缝章 · 桌面客户端（tkinter）。"""
+
+import json
+import os
+import queue
+import sys
+import threading
+import traceback
+from pathlib import Path
+
+import pymupdf
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from PIL import Image, ImageTk
+
+import seal_pdf
+from seal_pdf import SealSettings
+
+APP_NAME = "PDF 骑缝章"
+BG = "#eef1f5"
+CARD = "#ffffff"
+TEXT = "#202533"
+MUTED = "#78808f"
+LINE = "#e2e6ec"
+ACCENT = "#b8302a"
+ACCENT_DARK = "#9c2722"
+FONT = ("Microsoft YaHei UI", 9)
+FONT_B = ("Microsoft YaHei UI", 9, "bold")
+FONT_H = ("Microsoft YaHei UI", 13, "bold")
+
+CONFIG_DIR = Path(os.getenv("APPDATA") or Path.home()) / "PDF骑缝章"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+
+
+def resource_path(name):
+    base = getattr(sys, "_MEIPASS", str(Path(__file__).resolve().parent))
+    return Path(base) / name
+
+
+def human_size(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.pdfs = []
+        self.page_counts = {}
+        self.seal_path = None
+        self.seal_img = None
+        self.seal_cache = {}
+        self.strip_cache = {}
+        self.sel_idx = 0
+        self.page_idx = 0
+        self.running = False
+        self.stop_flag = False
+        self.q = queue.Queue()
+        self._photo = None
+        self._preview_job = None
+        self._thumb_photo = None
+        self.outputs = []
+
+        self._setup_style()
+        self._build_ui()
+        self._load_config()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.root.after(300, self.render_preview)
+
+    # ---------------- 样式 ----------------
+    def _setup_style(self):
+        s = ttk.Style()
+        try:
+            s.theme_use("clam")
+        except tk.TclError:
+            pass
+        s.configure(".", font=FONT, background=BG, foreground=TEXT)
+        s.configure("TFrame", background=BG)
+        s.configure("Card.TFrame", background=CARD)
+        s.configure("TLabel", background=CARD, foreground=TEXT)
+        s.configure("Muted.TLabel", background=CARD, foreground=MUTED)
+        s.configure("Hint.TLabel", background=CARD, foreground=MUTED,
+                    font=("Microsoft YaHei UI", 8))
+        s.configure("TButton", padding=(10, 5))
+        s.configure("Tool.TButton", padding=(8, 4), background="#f4f6f9",
+                    bordercolor=LINE, relief="flat")
+        s.map("Tool.TButton", background=[("active", "#e8ecf2")])
+        s.configure("Accent.TButton", background=ACCENT, foreground="white",
+                    font=("Microsoft YaHei UI", 10, "bold"), padding=(18, 9),
+                    bordercolor=ACCENT, relief="flat")
+        s.map("Accent.TButton",
+              background=[("active", ACCENT_DARK), ("disabled", "#d9b3b0")],
+              foreground=[("disabled", "#ffffff")])
+        s.configure("Stop.TButton", background="#6b7280", foreground="white",
+                    font=("Microsoft YaHei UI", 10, "bold"), padding=(18, 9),
+                    bordercolor="#6b7280", relief="flat")
+        s.map("Stop.TButton", background=[("active", "#565d69")])
+        s.configure("TCheckbutton", background=CARD, foreground=TEXT)
+        s.configure("TCombobox", padding=3)
+        s.configure("TSpinbox", padding=3)
+        s.configure("TScale", background=CARD)
+        s.configure("TRadiobutton", background=CARD, foreground=TEXT)
+        s.configure("Horizontal.TProgressbar", troughcolor="#e6e9ef",
+                    background=ACCENT, bordercolor="#e6e9ef", lightcolor=ACCENT,
+                    darkcolor=ACCENT, thickness=8)
+
+    # ---------------- 界面 ----------------
+    def _card(self, parent, **kw):
+        f = tk.Frame(parent, bg=CARD, highlightbackground=LINE,
+                     highlightthickness=1, bd=0, **kw)
+        return f
+
+    def _build_ui(self):
+        root = self.root
+        root.title(f"{APP_NAME} · 批量电子骑缝章")
+        root.configure(bg=BG)
+        root.geometry("1120x800")
+        root.minsize(960, 620)
+
+        # 顶部
+        head = tk.Frame(root, bg=BG)
+        head.pack(fill="x", padx=20, pady=(14, 6))
+        tk.Label(head, text="PDF 电子骑缝章", bg=BG, fg=TEXT,
+                 font=FONT_H).pack(side="left")
+        tk.Label(head, text="  批量按页数均分印章，翻页即合为一枚完整的章",
+                 bg=BG, fg=MUTED, font=FONT).pack(side="left", pady=(4, 0))
+
+        body = tk.Frame(root, bg=BG)
+        body.pack(fill="both", expand=True, padx=20, pady=(4, 8))
+        body.columnconfigure(0, weight=0, minsize=400)
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
+
+        left = tk.Frame(body, bg=CARD, width=400)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        left.grid_propagate(False)
+
+        canvas = tk.Canvas(left, bg=CARD, highlightthickness=0, width=384)
+        vsb = ttk.Scrollbar(left, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+
+        inner = tk.Frame(canvas, bg=CARD, width=380)
+        win = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>",
+                   lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>",
+                    lambda e: canvas.itemconfigure(win, width=e.width))
+
+        def on_wheel(e):
+            if inner.winfo_reqheight() > canvas.winfo_height():
+                canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
+        for w in (canvas, inner):
+            w.bind("<MouseWheel>", on_wheel)
+
+        self._build_left(inner)
+
+        right = self._card(body)
+        right.grid(row=0, column=1, sticky="nsew")
+        self._build_right(right)
+
+        # 底部状态栏
+        foot = tk.Frame(root, bg=BG)
+        foot.pack(fill="x", padx=20, pady=(0, 14))
+        self.status = tk.Label(foot, text="就绪", bg=BG, fg=MUTED, font=FONT,
+                               anchor="w")
+        self.status.pack(side="left", fill="x", expand=True)
+        self.progress = ttk.Progressbar(foot, mode="determinate", length=240)
+        self.progress.pack(side="left", padx=(10, 14))
+        self.start_btn = ttk.Button(foot, text="开始盖章",
+                                    style="Accent.TButton",
+                                    command=self.start_stamp)
+        self.start_btn.pack(side="right")
+
+    def _build_left(self, parent):
+        pad = 16
+
+        # ---- 印章 ----
+        tk.Label(parent, text="印章图片", bg=CARD, fg=TEXT,
+                 font=FONT_B).pack(anchor="w", padx=pad, pady=(14, 6))
+        row = tk.Frame(parent, bg=CARD)
+        row.pack(fill="x", padx=pad)
+        self.seal_box = tk.Label(row, bg="#f6f7fa", width=9, height=5,
+                                 text="未选择", fg=MUTED, font=FONT,
+                                 bd=0, highlightbackground=LINE,
+                                 highlightthickness=1)
+        self.seal_box.pack(side="left")
+        col = tk.Frame(row, bg=CARD)
+        col.pack(side="left", fill="x", expand=True, padx=(12, 0))
+        ttk.Button(col, text="选择印章图片…", style="Tool.TButton",
+                   command=self.choose_seal).pack(anchor="w")
+        self.seal_tip = tk.Label(col, text="推荐透明背景 PNG，直径 40~42mm",
+                                 bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8),
+                                 wraplength=220, justify="left")
+        self.seal_tip.pack(anchor="w", pady=(6, 0))
+
+        ttk.Separator(parent, orient="horizontal").pack(fill="x", padx=pad,
+                                                        pady=12)
+
+        # ---- 文件 ----
+        hdr = tk.Frame(parent, bg=CARD)
+        hdr.pack(fill="x", padx=pad)
+        tk.Label(hdr, text="PDF 文件", bg=CARD, fg=TEXT,
+                 font=FONT_B).pack(side="left")
+        self.file_count = tk.Label(hdr, text="0 份", bg=CARD, fg=MUTED,
+                                   font=FONT)
+        self.file_count.pack(side="right")
+
+        lb_frame = tk.Frame(parent, bg=CARD)
+        lb_frame.pack(fill="both", expand=True, padx=pad, pady=(6, 0))
+        self.listbox = tk.Listbox(lb_frame, activestyle="none", bd=0,
+                                  height=7,
+                                  highlightthickness=1,
+                                  highlightbackground=LINE,
+                                  highlightcolor=LINE, bg="#fbfcfe",
+                                  selectbackground="#f4e3e1",
+                                  selectforeground=TEXT, font=FONT,
+                                  exportselection=False)
+        sb = ttk.Scrollbar(lb_frame, orient="vertical",
+                           command=self.listbox.yview)
+        self.listbox.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.listbox.pack(side="left", fill="both", expand=True)
+        self.listbox.bind("<<ListboxSelect>>", self.on_select)
+        self.listbox.bind("<Double-Button-1>", lambda e: self.render_preview())
+
+        btns = tk.Frame(parent, bg=CARD)
+        btns.pack(fill="x", padx=pad, pady=(8, 0))
+        for text, cmd in (("添加文件", self.add_files),
+                          ("添加目录", self.add_folder),
+                          ("移除", self.remove_selected),
+                          ("清空", self.clear_files)):
+            ttk.Button(btns, text=text, style="Tool.TButton",
+                       width=7, command=cmd).pack(side="left", padx=(0, 6))
+
+        ttk.Separator(parent, orient="horizontal").pack(fill="x", padx=pad,
+                                                        pady=12)
+
+        # ---- 参数 ----
+        tk.Label(parent, text="盖章设置", bg=CARD, fg=TEXT,
+                 font=FONT_B).pack(anchor="w", padx=pad)
+        grid = tk.Frame(parent, bg=CARD)
+        grid.pack(fill="x", padx=pad, pady=(8, 0))
+        grid.columnconfigure(2, weight=1)
+
+        self.v_side = tk.StringVar(value="右侧")
+        self.v_size = tk.StringVar(value="42")
+        self.v_margin = tk.StringVar(value="0")
+        self.v_pos = tk.DoubleVar(value=0.5)
+        self.v_group = tk.StringVar(value="0")
+        self.v_opacity = tk.DoubleVar(value=1.0)
+        self.v_reverse = tk.BooleanVar(value=False)
+
+        def lab(r, c, t, pad=0):
+            tk.Label(grid, text=t, bg=CARD, fg=TEXT, font=FONT).grid(
+                row=r, column=c, sticky="w", pady=4, padx=(pad, 5))
+
+        def unit(r, c, t):
+            tk.Label(grid, text=t, bg=CARD, fg=MUTED, font=FONT).grid(
+                row=r, column=c, sticky="w", padx=(4, 0))
+
+        lab(0, 0, "位置")
+        cb = ttk.Combobox(grid, textvariable=self.v_side, values=["右侧", "左侧"],
+                          state="readonly", width=8)
+        cb.grid(row=0, column=1, sticky="w")
+        cb.bind("<<ComboboxSelected>>", self.schedule_preview)
+
+        lab(0, 3, "直径", pad=16)
+        sp = ttk.Spinbox(grid, from_=15, to=90, increment=1, width=6,
+                         textvariable=self.v_size, command=self.schedule_preview)
+        sp.grid(row=0, column=4, sticky="w")
+        sp.bind("<KeyRelease>", self.schedule_preview)
+        unit(0, 5, "mm")
+
+        lab(1, 0, "距边")
+        sp = ttk.Spinbox(grid, from_=0, to=40, increment=1, width=6,
+                         textvariable=self.v_margin, command=self.schedule_preview)
+        sp.grid(row=1, column=1, sticky="w")
+        sp.bind("<KeyRelease>", self.schedule_preview)
+        unit(1, 2, "mm")
+
+        lab(1, 3, "分组", pad=16)
+        sp = ttk.Spinbox(grid, from_=0, to=999, increment=1, width=6,
+                         textvariable=self.v_group, command=self.schedule_preview)
+        sp.grid(row=1, column=4, sticky="w")
+        sp.bind("<KeyRelease>", self.schedule_preview)
+        unit(1, 5, "页/组")
+
+        # 垂直位置
+        prow = tk.Frame(grid, bg=CARD)
+        prow.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(6, 2))
+        tk.Label(prow, text="垂直位置", bg=CARD, fg=TEXT, font=FONT).pack(
+            side="left")
+        self.pos_lab = tk.Label(prow, text="50%", bg=CARD, fg=MUTED, font=FONT,
+                                width=4, anchor="e")
+        self.pos_lab.pack(side="right")
+        sc = ttk.Scale(prow, from_=0, to=1, variable=self.v_pos,
+                       command=self.on_pos)
+        sc.pack(side="left", fill="x", expand=True, padx=(8, 8))
+
+        # 不透明度
+        orow = tk.Frame(grid, bg=CARD)
+        orow.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(2, 2))
+        tk.Label(orow, text="不透明度", bg=CARD, fg=TEXT, font=FONT).pack(
+            side="left")
+        self.op_lab = tk.Label(orow, text="100%", bg=CARD, fg=MUTED, font=FONT,
+                               width=4, anchor="e")
+        self.op_lab.pack(side="right")
+        sc = ttk.Scale(orow, from_=0.4, to=1.0, variable=self.v_opacity,
+                       command=self.on_opacity)
+        sc.pack(side="left", fill="x", expand=True, padx=(8, 8))
+
+        ttk.Checkbutton(parent, text="反转分条顺序（页序与章序相反时使用）",
+                        variable=self.v_reverse,
+                        command=self.schedule_preview).pack(anchor="w",
+                                                            padx=pad, pady=(6, 0))
+
+        # ---- 输出 ----
+        tk.Label(parent, text="输出目录", bg=CARD, fg=TEXT,
+                 font=FONT_B).pack(anchor="w", padx=pad, pady=(10, 4))
+        self.v_custom_out = tk.BooleanVar(value=False)
+        ttk.Checkbutton(parent, text="输出到指定目录（默认与源文件同目录）",
+                        variable=self.v_custom_out,
+                        command=self.on_outmode).pack(anchor="w", padx=pad)
+        orow = tk.Frame(parent, bg=CARD)
+        orow.pack(fill="x", padx=pad, pady=(6, 0))
+        self.v_outdir = tk.StringVar()
+        self.out_entry = ttk.Entry(orow, textvariable=self.v_outdir)
+        self.out_entry.pack(side="left", fill="x", expand=True)
+        self.browse_btn = ttk.Button(orow, text="浏览…", style="Tool.TButton",
+                                     command=self.pick_outdir)
+        self.browse_btn.pack(side="left", padx=(6, 0))
+        self.out_entry.state(["disabled"])
+        self.browse_btn.state(["disabled"])
+
+    def _build_right(self, parent):
+        bar = tk.Frame(parent, bg=CARD)
+        bar.pack(fill="x", padx=14, pady=(12, 6))
+        ttk.Button(bar, text="◀", width=3, style="Tool.TButton",
+                   command=lambda: self.flip_page(-1)).pack(side="left")
+        ttk.Button(bar, text="▶", width=3, style="Tool.TButton",
+                   command=lambda: self.flip_page(1)).pack(side="left",
+                                                          padx=(4, 0))
+        self.page_lab = tk.Label(bar, text="第 0 / 0 页", bg=CARD, fg=MUTED,
+                                 font=FONT)
+        self.page_lab.pack(side="left", padx=10)
+        tk.Label(bar, text="预览", bg=CARD, fg=MUTED,
+                 font=FONT).pack(side="right")
+
+        wrap = tk.Frame(parent, bg="#dfe3ea")
+        wrap.pack(fill="both", expand=True, padx=14, pady=(0, 12))
+        self.canvas = tk.Canvas(wrap, bg="#dfe3ea", highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<Configure>", lambda e: self.schedule_preview())
+
+        self.hint = tk.Label(parent, text="添加 PDF 后在此预览盖章效果",
+                             bg=CARD, fg=MUTED, font=FONT)
+        self.hint.place(relx=0.5, rely=0.5, anchor="center")
+
+    # ---------------- 配置 ----------------
+    def _load_config(self):
+        try:
+            cfg = json.loads(CONFIG_FILE.read_text("utf-8"))
+        except Exception:
+            return
+        self.v_side.set(cfg.get("side", "右侧"))
+        self.v_size.set(str(cfg.get("size", 42)))
+        self.v_margin.set(str(cfg.get("margin", 0)))
+        self.v_pos.set(cfg.get("pos", 0.5))
+        self.pos_lab.config(text=f"{int(self.v_pos.get() * 100)}%")
+        self.v_group.set(str(cfg.get("group", 0)))
+        self.v_opacity.set(cfg.get("opacity", 1.0))
+        self.op_lab.config(text=f"{int(self.v_opacity.get() * 100)}%")
+        self.v_reverse.set(cfg.get("reverse", False))
+        self.v_outdir.set(cfg.get("outdir", ""))
+        self.v_custom_out.set(bool(cfg.get("outdir")))
+        if cfg.get("outdir"):
+            self.out_entry.state(["!disabled"])
+            self.browse_btn.state(["!disabled"])
+
+    def _save_config(self):
+        outdir = self.v_outdir.get().strip() if self.v_custom_out.get() else ""
+        cfg = dict(side=self.v_side.get(), size=self.v_size.get(),
+                   margin=self.v_margin.get(), pos=self.v_pos.get(),
+                   group=self.v_group.get(), opacity=self.v_opacity.get(),
+                   reverse=self.v_reverse.get(),
+                   outdir=outdir)
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2),
+                                   "utf-8")
+        except Exception:
+            pass
+
+    # ---------------- 事件 ----------------
+    def on_pos(self, _=None):
+        self.pos_lab.config(text=f"{int(float(self.v_pos.get()) * 100)}%")
+        self.schedule_preview()
+
+    def on_opacity(self, _=None):
+        self.op_lab.config(text=f"{int(float(self.v_opacity.get()) * 100)}%")
+        self.schedule_preview()
+
+    def on_outmode(self):
+        if self.v_custom_out.get():
+            self.out_entry.state(["!disabled"])
+            self.browse_btn.state(["!disabled"])
+            if not self.v_outdir.get().strip():
+                self.pick_outdir()
+        else:
+            self.out_entry.state(["disabled"])
+            self.browse_btn.state(["disabled"])
+
+    def pick_outdir(self):
+        d = filedialog.askdirectory(title="选择输出目录")
+        if d:
+            self.v_outdir.set(d)
+        elif not self.v_outdir.get().strip():
+            self.v_custom_out.set(False)
+            self.out_entry.state(["disabled"])
+            self.browse_btn.state(["disabled"])
+
+    def on_select(self, _=None):
+        sel = self.listbox.curselection()
+        if sel:
+            self.sel_idx = sel[0]
+            self.page_idx = 0
+            self.schedule_preview()
+
+    def flip_page(self, d):
+        if not self.pdfs:
+            return
+        n = self.page_counts.get(self.pdfs[self.sel_idx], 1)
+        self.page_idx = max(0, min(self.page_idx + d, n - 1))
+        self.render_preview()
+
+    # ---------------- 文件 ----------------
+    def add_files(self):
+        paths = filedialog.askopenfilenames(
+            title="选择 PDF 文件", filetypes=[("PDF 文件", "*.pdf")])
+        self._add_paths([Path(p) for p in paths])
+
+    def add_folder(self):
+        d = filedialog.askdirectory(title="选择包含 PDF 的文件夹")
+        if not d:
+            return
+        self._add_paths(sorted(p for p in Path(d).iterdir()
+                               if p.suffix.lower() == ".pdf"))
+
+    def _add_paths(self, paths):
+        existing = {str(p.resolve()).lower() for p in self.pdfs}
+        added = 0
+        for p in paths:
+            key = str(p.resolve()).lower()
+            if key in existing:
+                continue
+            try:
+                doc = pymupdf.open(p)
+                n = doc.page_count
+                doc.close()
+            except Exception:
+                continue
+            existing.add(key)
+            self.pdfs.append(p)
+            self.page_counts[p] = n
+            self.listbox.insert("end", f"  {p.name}    ·  {n} 页")
+            added += 1
+        if added:
+            self.sel_idx = len(self.pdfs) - 1 if not self.listbox.curselection() \
+                else self.sel_idx
+            self.listbox.selection_clear(0, "end")
+            self.listbox.selection_set(self.sel_idx)
+            self.page_idx = 0
+            self.schedule_preview()
+        self._update_count()
+
+    def remove_selected(self):
+        sel = list(self.listbox.curselection())
+        for i in reversed(sel):
+            p = self.pdfs.pop(i)
+            self.page_counts.pop(p, None)
+            self.listbox.delete(i)
+        if self.pdfs:
+            self.sel_idx = min(self.sel_idx, len(self.pdfs) - 1)
+            self.listbox.selection_set(self.sel_idx)
+            self.page_idx = 0
+        self._update_count()
+        self.schedule_preview()
+
+    def clear_files(self):
+        self.pdfs.clear()
+        self.page_counts.clear()
+        self.listbox.delete(0, "end")
+        self._update_count()
+        self.schedule_preview()
+
+    def _update_count(self):
+        self.file_count.config(text=f"{len(self.pdfs)} 份")
+
+    # ---------------- 印章 ----------------
+    def choose_seal(self):
+        path = filedialog.askopenfilename(
+            title="选择印章图片",
+            filetypes=[("图片", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff"),
+                       ("所有文件", "*.*")])
+        if not path:
+            return
+        try:
+            img = seal_pdf.load_seal(path)
+        except Exception as e:
+            messagebox.showerror("无法读取图片", str(e))
+            return
+        self.seal_path = path
+        self.seal_img = img
+        self.seal_cache.clear()
+        self.strip_cache.clear()
+        self._show_thumb(img)
+        self.seal_tip.config(text=self._seal_caption(path, img))
+        self.schedule_preview()
+
+    @staticmethod
+    def _seal_caption(path, img):
+        name = Path(path).name
+        if len(name) > 26:
+            name = name[:23] + "…"
+        return f"{name}\n{img.width} × {img.height}"
+
+    def _show_thumb(self, img):
+        t = img.copy()
+        t.thumbnail((86, 86), Image.LANCZOS)
+        bg = Image.new("RGBA", t.size, (255, 255, 255, 255))
+        bg.alpha_composite(t)
+        self._thumb_photo = ImageTk.PhotoImage(bg.convert("RGB"))
+        self.seal_box.config(image=self._thumb_photo, text="", width=0, height=0)
+
+    def current_seal(self):
+        """按当前不透明度返回印章图片。"""
+        if not self.seal_img:
+            return None
+        op = round(float(self.v_opacity.get()), 2)
+        key = (self.seal_path, op)
+        if key not in self.seal_cache:
+            if len(self.seal_cache) > 8:
+                self.seal_cache.clear()
+            self.seal_cache[key] = seal_pdf.load_seal(self.seal_path, op)
+        return self.seal_cache[key]
+
+    # ---------------- 参数 ----------------
+    def build_cfg(self):
+        def num(var, default, cast=float):
+            try:
+                return cast(var.get())
+            except Exception:
+                return default
+        return SealSettings(
+            side="right" if self.v_side.get() == "右侧" else "left",
+            size=max(10.0, num(self.v_size, 42.0)),
+            margin=max(0.0, num(self.v_margin, 0.0)),
+            pos=min(1.0, max(0.0, float(self.v_pos.get()))),
+            group=max(0, num(self.v_group, 0, int)),
+            reverse=bool(self.v_reverse.get()),
+            opacity=min(1.0, max(0.0, float(self.v_opacity.get()))),
+        )
+
+    # ---------------- 预览 ----------------
+    def schedule_preview(self, _=None):
+        if self._preview_job:
+            self.root.after_cancel(self._preview_job)
+        self._preview_job = self.root.after(180, self.render_preview)
+
+    def render_preview(self):
+        self._preview_job = None
+        c = self.canvas
+        c.delete("all")
+        if not self.pdfs:
+            self.hint.place(relx=0.5, rely=0.5, anchor="center")
+            self.page_lab.config(text="第 0 / 0 页")
+            return
+
+        self.hint.place_forget()
+        pdf = self.pdfs[min(self.sel_idx, len(self.pdfs) - 1)]
+        try:
+            doc = pymupdf.open(pdf)
+        except Exception as e:
+            self._preview_error(str(e))
+            return
+        try:
+            if doc.needs_pass:
+                self._preview_error("该 PDF 有打开密码")
+                return
+            n = doc.page_count
+            self.page_idx = max(0, min(self.page_idx, n - 1))
+            self.page_lab.config(text=f"第 {self.page_idx + 1} / {n} 页")
+            seal = self.current_seal()
+            if seal:
+                seal_pdf.stamp_single_page(doc, self.page_idx, seal,
+                                           self.build_cfg(), self.strip_cache)
+            page = doc[self.page_idx]
+            cw = max(c.winfo_width(), 100)
+            ch = max(c.winfo_height(), 100)
+            z = min((cw - 48) / page.rect.width, (ch - 48) / page.rect.height)
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(z, z), alpha=False)
+            img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            self._photo = ImageTk.PhotoImage(img)
+            x0 = (cw - pix.width) / 2
+            y0 = (ch - pix.height) / 2
+            c.create_rectangle(x0 - 1, y0 - 1, x0 + pix.width + 1,
+                               y0 + pix.height + 1, outline="#c3c9d4")
+            c.create_image(x0, y0, image=self._photo, anchor="nw")
+        except Exception:
+            traceback.print_exc()
+            self._preview_error("预览失败")
+        finally:
+            doc.close()
+
+    def _preview_error(self, msg):
+        self.canvas.delete("all")
+        self.page_lab.config(text="第 0 / 0 页")
+        self.hint.config(text=msg)
+        self.hint.place(relx=0.5, rely=0.5, anchor="center")
+
+    # ---------------- 盖章 ----------------
+    def start_stamp(self):
+        if self.running:
+            self.stop_flag = True
+            self.start_btn.config(text="正在停止…", state="disabled")
+            return
+        if not self.pdfs:
+            messagebox.showinfo("提示", "请先添加要处理的 PDF 文件。")
+            return
+        if not self.seal_img:
+            messagebox.showinfo("提示", "请先选择印章图片。")
+            return
+        if self.v_custom_out.get() and not self.v_outdir.get().strip():
+            messagebox.showinfo("提示", "请选择输出目录。")
+            return
+
+        self.running = True
+        self.stop_flag = False
+        self.outputs = []
+        self.progress["value"] = 0
+        self.start_btn.config(text="停止", style="Stop.TButton", state="normal")
+        self.status.config(text="正在准备…")
+        cfg = self.build_cfg()
+        seal = self.current_seal()
+        outdir = Path(self.v_outdir.get().strip()) \
+            if self.v_custom_out.get() else None
+        pdfs = list(self.pdfs)
+        threading.Thread(target=self._worker, args=(cfg, seal, pdfs, outdir),
+                         daemon=True).start()
+        self.root.after(80, self._poll)
+
+    def _worker(self, cfg, seal, pdfs, outdir):
+        ok = fail = 0
+        total = len(pdfs)
+        try:
+            for i, pdf in enumerate(pdfs):
+                if self.stop_flag:
+                    break
+                self.q.put(("status", f"正在处理 {i + 1}/{total}：{pdf.name}"))
+                base = (i / total) * 100
+
+                def prog(d, t, base=base, total=total):
+                    self.q.put(("progress", base + (d / max(t, 1)) * (100 / total)))
+
+                try:
+                    out = seal_pdf.stamp_pdf(
+                        pdf, seal, cfg, outdir or pdf.parent,
+                        cache=None, progress=prog,
+                        should_stop=lambda: self.stop_flag)
+                    if out:
+                        ok += 1
+                        self.outputs.append(out)
+                        self.q.put(("log", f"完成：{out.name}"))
+                    else:
+                        self.q.put(("log", f"已取消：{pdf.name}"))
+                except Exception as e:
+                    fail += 1
+                    self.q.put(("log", f"失败：{pdf.name} — {e}"))
+        except Exception:
+            self.q.put(("log", traceback.format_exc()))
+            fail += 1
+        finally:
+            self.q.put(("done", ok, fail, self.stop_flag))
+
+    def _poll(self):
+        try:
+            while True:
+                msg = self.q.get_nowait()
+                kind = msg[0]
+                if kind == "status":
+                    self.status.config(text=msg[1])
+                elif kind == "progress":
+                    self.progress["value"] = msg[1]
+                elif kind == "log":
+                    self.status.config(text=msg[1])
+                elif kind == "done":
+                    self._finish(msg[1], msg[2], msg[3])
+        except queue.Empty:
+            pass
+        if self.running:
+            self.root.after(80, self._poll)
+
+    def _finish(self, ok, fail, stopped):
+        self.running = False
+        self.progress["value"] = 100 if not stopped else self.progress["value"]
+        self.start_btn.config(text="开始盖章", style="Accent.TButton",
+                              state="normal")
+        if stopped:
+            self.status.config(text=f"已停止，完成 {ok} 份")
+            return
+        self.status.config(text=f"完成 {ok} 份" + (f"，失败 {fail} 份" if fail else ""))
+        if ok:
+            d = self.outputs[0].parent
+            if messagebox.askyesno("盖章完成",
+                                   f"成功处理 {ok} 份文件。\n\n是否打开输出目录？"):
+                try:
+                    os.startfile(d)
+                except Exception:
+                    pass
+        elif fail:
+            messagebox.showerror("处理失败", "所有文件都处理失败，请检查文件是否被占用。")
+
+    # ---------------- 关闭 ----------------
+    def on_close(self):
+        if self.running:
+            if not messagebox.askyesno("正在处理", "任务还在进行，确定要退出吗？"):
+                return
+            self.stop_flag = True
+        self._save_config()
+        self.root.destroy()
+
+
+def main():
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+    root = tk.Tk()
+    try:
+        root.iconbitmap(default=str(resource_path("app.ico")))
+    except Exception:
+        pass
+    app = App(root)
+
+    if len(sys.argv) >= 3 and sys.argv[1] == "--self-test":
+        folder = Path(sys.argv[2])
+        if folder.is_dir():
+            app._add_paths(sorted(p for p in folder.iterdir()
+                                  if p.suffix.lower() == ".pdf"))
+            seals = [p for p in folder.iterdir()
+                     if p.suffix.lower() == ".png" and p.name != "gui.png"]
+            seals.sort(key=lambda p: (("alpha" not in p.name.lower()),
+                                      -p.stat().st_size))
+            if seals:
+                img = seal_pdf.load_seal(str(seals[0]))
+                app.seal_path = str(seals[0])
+                app.seal_img = img
+                app._show_thumb(img)
+                app.seal_tip.config(text=App._seal_caption(str(seals[0]), img))
+
+        def shot():
+            root.update()
+            try:
+                root.attributes("-topmost", True)
+                root.update()
+                if app.seal_img and app.pdfs:
+                    seal_pdf.stamp_pdf(app.pdfs[0], app.current_seal(),
+                                       app.build_cfg(), folder / "out_gui")
+                from PIL import ImageGrab
+                x, y = root.winfo_rootx(), root.winfo_rooty()
+                w, h = root.winfo_width(), root.winfo_height()
+                ImageGrab.grab(bbox=(x, y, x + w, y + h)).save(folder / "gui.png")
+            except Exception as e:
+                print("自检失败", e)
+            root.destroy()
+
+        root.after(1200, shot)
+
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
