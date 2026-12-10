@@ -8,6 +8,8 @@
 - **桌面客户端** `seal_gui.py`（已打包为 `dist\PDF骑缝章.exe`，双击即用）
 - **命令行** `seal_pdf.py`（可脚本化、批量处理）
 
+![界面截图](docs/screenshot.png)
+
 ## 一、客户端
 
 双击 `PDF骑缝章.exe`（或 `python seal_gui.py`）：
