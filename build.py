@@ -10,10 +10,16 @@
 可选：设置环境变量 UPX_DIR 指向 upx 目录以启用压缩。
 """
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+# 保证在非 UTF-8 控制台（如 CI 的 cp1252）下也能打印中文路径
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "dist"
