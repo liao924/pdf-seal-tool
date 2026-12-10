@@ -15,12 +15,15 @@
 双击 `PDF骑缝章.exe`（或 `python seal_gui.py`）：
 
 1. 点「选择印章图片…」，选透明背景 PNG；
-2. 点「添加文件」或「添加目录」加入 PDF；
+2. 点「添加文件」或「添加目录」加入 PDF，也可以**直接把 PDF、文件夹或印章图片拖进窗口**；
 3. 左侧调位置 / 直径 / 距边 / 垂直位置 / 分组，右侧实时预览；
 4. 点「开始盖章」。
 
 默认输出到每份 PDF 所在文件夹，文件名加 `_骑缝章` 后缀；也可勾选
 「输出到指定目录」。设置会自动记住（保存在 `%APPDATA%\PDF骑缝章`）。
+
+也可以运行安装版 `PDF-Seal-Setup-v1.1.0.exe`，按向导安装，自动创建
+桌面和开始菜单快捷方式，支持卸载。
 
 ### 参数说明
 
@@ -69,12 +72,19 @@ python seal_pdf.py 文件.pdf -s 公章.png --side left --reverse
 依赖：
 
 ```bat
-pip install pymupdf pillow pyinstaller
+pip install pymupdf pillow pyinstaller tkinterdnd2
 ```
 
-打包：
+打包 exe：
 
 ```bat
 pyinstaller --noconfirm --onefile --windowed --name "PDF骑缝章" ^
-  --icon app.ico --add-data "app.ico;." seal_gui.py
+  --icon app.ico --add-data "app.ico;." ^
+  --collect-all tkinterdnd2 seal_gui.py
+```
+
+打包安装向导（需安装 [Inno Setup](https://jrsoftware.org/isinfo.php)）：
+
+```bat
+ISCC.exe installer.iss
 ```

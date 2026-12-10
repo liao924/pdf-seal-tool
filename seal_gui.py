@@ -14,12 +14,19 @@ import pymupdf
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+    DND = True
+except Exception:
+    DND = False
+
 from PIL import Image, ImageTk
 
 import seal_pdf
 from seal_pdf import SealSettings
 
 APP_NAME = "PDF 骑缝章"
+APP_VERSION = "1.1.0"
 BG = "#eef1f5"
 CARD = "#ffffff"
 TEXT = "#202533"
@@ -68,6 +75,7 @@ class App:
 
         self._setup_style()
         self._build_ui()
+        self._setup_dnd()
         self._load_config()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(300, self.render_preview)
@@ -117,7 +125,7 @@ class App:
 
     def _build_ui(self):
         root = self.root
-        root.title(f"{APP_NAME} · 批量电子骑缝章")
+        root.title(f"{APP_NAME} v{APP_VERSION} · 批量电子骑缝章")
         root.configure(bg=BG)
         root.geometry("1120x800")
         root.minsize(960, 620)
@@ -238,6 +246,9 @@ class App:
                           ("清空", self.clear_files)):
             ttk.Button(btns, text=text, style="Tool.TButton",
                        width=7, command=cmd).pack(side="left", padx=(0, 6))
+        tk.Label(parent, text="也可以把 PDF、文件夹或印章图片直接拖进窗口",
+                 bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(
+            anchor="w", padx=pad, pady=(6, 0))
 
         ttk.Separator(parent, orient="horizontal").pack(fill="x", padx=pad,
                                                         pady=12)
@@ -479,6 +490,7 @@ class App:
             self.page_idx = 0
             self.schedule_preview()
         self._update_count()
+        return added
 
     def remove_selected(self):
         sel = list(self.listbox.curselection())
@@ -503,25 +515,85 @@ class App:
     def _update_count(self):
         self.file_count.config(text=f"{len(self.pdfs)} 份")
 
+    # ---------------- 拖拽 ----------------
+    def _setup_dnd(self):
+        if not DND or not hasattr(self.root, "drop_target_register"):
+            return
+        stack = [self.root]
+        while stack:
+            w = stack.pop()
+            stack.extend(w.winfo_children())
+            try:
+                w.drop_target_register(DND_FILES)
+                w.dnd_bind("<<Drop>>", self.on_drop)
+            except Exception:
+                pass
+        for w in (self.listbox, self.canvas):
+            w.dnd_bind("<<DropEnter>>", lambda e: self.set_drop_glow(True))
+            w.dnd_bind("<<DropLeave>>", lambda e: self.set_drop_glow(False))
+
+    def set_drop_glow(self, on):
+        self.listbox.config(highlightbackground=ACCENT if on else LINE,
+                            highlightcolor=ACCENT if on else LINE)
+        self.canvas.config(bg="#ece0dd" if on else "#dfe3ea")
+        if on:
+            self.status.config(text="松开鼠标即可添加")
+
+    def on_drop(self, event):
+        self.set_drop_glow(False)
+        try:
+            paths = [Path(p) for p in self.root.tk.splitlist(event.data)]
+        except Exception:
+            paths = [Path(p.strip("{}")) for p in str(event.data).split()]
+
+        pdfs, imgs = [], []
+        for p in paths:
+            if p.is_dir():
+                pdfs.extend(sorted(q for q in p.iterdir()
+                                   if q.is_file()
+                                   and q.suffix.lower() == ".pdf"))
+            elif p.suffix.lower() == ".pdf":
+                pdfs.append(p)
+            elif p.suffix.lower() in self.IMG_EXTS:
+                imgs.append(p)
+
+        added = self._add_paths(pdfs) if pdfs else 0
+        if imgs:
+            self.set_seal(str(imgs[0]))
+
+        if pdfs or imgs:
+            parts = []
+            if added:
+                parts.append(f"已添加 {added} 个 PDF")
+            if imgs:
+                parts.append(f"印章：{imgs[0].name}")
+            self.status.config(text="，".join(parts) or "没有可添加的新文件")
+        else:
+            self.status.config(text="只支持 PDF 文件、文件夹或印章图片")
+
     # ---------------- 印章 ----------------
+    IMG_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
+
     def choose_seal(self):
         path = filedialog.askopenfilename(
             title="选择印章图片",
             filetypes=[("图片", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff"),
                        ("所有文件", "*.*")])
-        if not path:
-            return
+        if path:
+            self.set_seal(path)
+
+    def set_seal(self, path):
         try:
             img = seal_pdf.load_seal(path)
         except Exception as e:
             messagebox.showerror("无法读取图片", str(e))
             return
-        self.seal_path = path
+        self.seal_path = str(path)
         self.seal_img = img
         self.seal_cache.clear()
         self.strip_cache.clear()
         self._show_thumb(img)
-        self.seal_tip.config(text=self._seal_caption(path, img))
+        self.seal_tip.config(text=self._seal_caption(str(path), img))
         self.schedule_preview()
 
     @staticmethod
@@ -744,7 +816,14 @@ def main():
     except Exception:
         pass
 
-    root = tk.Tk()
+    root = None
+    if DND:
+        try:
+            root = TkinterDnD.Tk()
+        except Exception:
+            root = None
+    if root is None:
+        root = tk.Tk()
     try:
         root.iconbitmap(default=str(resource_path("app.ico")))
     except Exception:
