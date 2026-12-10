@@ -1,0 +1,4 @@
+-r requirements.txt
+
+# 打包与发布
+pyinstaller>=6.0

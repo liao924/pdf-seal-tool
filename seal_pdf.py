@@ -15,14 +15,19 @@
 
 import argparse
 import io
+import re
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import pymupdf
-from PIL import Image
+from PIL import Image, ImageChops
 
 MM = 72.0 / 25.4  # 1 毫米 = 2.8346 pt
+
+# 印章标准红（仅保留红色模式下统一使用）
+SEAL_RED = (186, 32, 27)
 
 
 @dataclass
@@ -35,6 +40,8 @@ class SealSettings:
     reverse: bool = False    # 反转分条顺序
     opacity: float = 1.0     # 不透明度
     suffix: str = "_骑缝章"
+    template: str = ""       # 输出文件名模板，非空时优先于 suffix
+                             # 占位符：{name} {date} {index} {seal}
 
 
 def collect_pdfs(items):
@@ -68,11 +75,94 @@ def load_seal(path, opacity=1.0):
     return img
 
 
+def _ramp(value, low, high, out=255):
+    """把 value 从 [low, high] 线性映射到 [0, out]，超界截断。"""
+    if high <= low:
+        return out if value >= high else 0
+    return max(0, min(out, round((value - low) * out / (high - low))))
+
+
+def has_transparency(img):
+    """判断图像是否已经有明显透明区域。"""
+    if img.mode != "RGBA":
+        return False
+    return img.getchannel("A").getextrema()[0] < 250
+
+
+def remove_white_background(img, threshold=236, dark=200):
+    """把接近白色的底变成透明，保留原有颜色；透明处叠加保持透明。
+
+    threshold：灰度大于等于此值的像素视为背景；
+    dark     ：灰度小于等于此值的像素完全保留。
+    """
+    if img.mode != "RGBA":
+        img = img.convert("RGBA")
+    gray = img.convert("L")
+    inv = ImageChops.invert(gray)
+    a = inv.point(lambda v: _ramp(v, 255 - threshold, 255 - dark))
+    a = ImageChops.multiply(a, img.getchannel("A"))
+    out = img.copy()
+    out.putalpha(a)
+    return out
+
+
+def keep_red_only(img, threshold=45):
+    """只保留偏红的笔画（去掉黑字/灰底/阴影），并统一为标准印章红。
+
+    依据像素的“红度” R - max(G, B) 生成透明度，值越大越不透明。
+    """
+    if img.mode != "RGBA":
+        img = img.convert("RGBA")
+    r, g, b = img.split()[:3]
+    mx = ImageChops.lighter(g, b)
+    diff = ImageChops.subtract(r, mx)
+    a = diff.point(lambda v: _ramp(v, 8, max(16, threshold * 2)))
+    a = ImageChops.multiply(a, img.getchannel("A"))
+    color = Image.new("RGB", img.size, SEAL_RED)
+    out = color.convert("RGBA")
+    out.putalpha(a)
+    return out
+
+
+def prepare_seal(img, mode="auto", threshold=236):
+    """按模式处理印章：auto 仅在原图不透明白底时去底；white 强制去白底；
+    red 仅保留红色；none 原样返回。"""
+    if mode in ("none", None):
+        return img
+    if img.mode != "RGBA":
+        img = img.convert("RGBA")
+    if mode == "red":
+        return keep_red_only(img)
+    if has_transparency(img):
+        return img
+    return remove_white_background(img, threshold=threshold)
+
+
 def page_groups(total, group):
     order = list(range(total))
     if group and group > 0:
         return [order[i:i + group] for i in range(0, total, group)]
     return [order]
+
+
+def sanitize_filename(name):
+    """去掉 Windows 文件名非法字符。"""
+    name = re.sub(r'[\\/:*?"<>|\r\n\t]', "_", str(name)).strip(" .")
+    return name or "output"
+
+
+def output_name(stem, cfg: SealSettings, index=1, seal_name=""):
+    """根据模板生成输出文件名（含 .pdf）。"""
+    tmpl = (cfg.template or "").strip() or ("{name}" + cfg.suffix)
+    try:
+        built = tmpl.format(name=stem, date=time.strftime("%Y%m%d"),
+                            index=index, seal=Path(seal_name).stem)
+    except (KeyError, IndexError, ValueError):
+        built = stem + cfg.suffix
+    built = sanitize_filename(built)
+    if not built.lower().endswith(".pdf"):
+        built += ".pdf"
+    return built
 
 
 def split_strips(img, n, reverse=False):
@@ -154,20 +244,24 @@ def stamp_single_page(doc, pno, seal_img, cfg: SealSettings, cache=None):
 
 
 def stamp_pdf(pdf_path, seal_img, cfg: SealSettings, outdir, cache=None,
-              progress=None, should_stop=None):
+              progress=None, should_stop=None, index=1, seal_name="",
+              password=None):
     """处理单个 PDF，成功返回输出路径，被取消返回 None。"""
     doc = pymupdf.open(pdf_path)
     try:
         if doc.needs_pass:
-            raise RuntimeError("文件有密码，无法处理")
+            if password and doc.authenticate(password):
+                pass
+            else:
+                raise RuntimeError("文件有密码，需要提供密码")
         done = stamp_document(doc, seal_img, cfg, cache, progress, should_stop)
         if done < doc.page_count:
             return None
         outdir = Path(outdir)
         outdir.mkdir(parents=True, exist_ok=True)
-        out = outdir / f"{Path(pdf_path).stem}{cfg.suffix}.pdf"
-        if out.resolve() == Path(pdf_path).resolve():
-            out = outdir / f"{Path(pdf_path).stem}{cfg.suffix}_1.pdf"
+        out = outdir / output_name(Path(pdf_path).stem, cfg, index, seal_name)
+        while out.resolve() == Path(pdf_path).resolve():
+            out = out.with_name(f"{out.stem}_1{out.suffix}")
         doc.save(out, garbage=4, deflate=True)
         return out
     finally:
@@ -189,25 +283,36 @@ def main():
     ap.add_argument("--reverse", action="store_true", help="反转印章分条顺序")
     ap.add_argument("--opacity", type=float, default=1.0, help="不透明度 0~1")
     ap.add_argument("--suffix", default="_骑缝章", help="输出文件名后缀")
+    ap.add_argument("--name-template", default="",
+                    help="输出文件名模板，占位符 {name} {date} {index} {seal}")
+    ap.add_argument("--remove-bg", choices=["auto", "white", "red", "none"],
+                    default="none",
+                    help="印章背景处理：auto 自动去白底 / white 去白底 / "
+                         "red 仅保留红色 / none 原样")
+    ap.add_argument("--password", help="PDF 打开密码（如有）")
     args = ap.parse_args()
 
     cfg = SealSettings(side=args.side, size=args.size, margin=args.margin,
                        pos=args.pos, group=args.group, reverse=args.reverse,
                        opacity=max(0.0, min(1.0, args.opacity)),
-                       suffix=args.suffix)
+                       suffix=args.suffix, template=args.name_template)
 
     pdfs = collect_pdfs(args.pdf)
     if not pdfs:
         sys.exit("没有找到可处理的 PDF。")
 
-    seal_img = load_seal(args.seal, cfg.opacity)
+    seal_img = prepare_seal(load_seal(args.seal), mode=args.remove_bg)
+    if cfg.opacity < 1.0:
+        a = seal_img.getchannel("A").point(lambda v: int(v * cfg.opacity))
+        seal_img.putalpha(a)
     base_out = Path(args.outdir) if args.outdir else None
 
     ok = 0
-    for pdf in pdfs:
+    for i, pdf in enumerate(pdfs, 1):
         outdir = base_out if base_out else pdf.parent
         try:
-            out = stamp_pdf(pdf, seal_img, cfg, outdir,
+            out = stamp_pdf(pdf, seal_img, cfg, outdir, index=i,
+                            seal_name=args.seal, password=args.password,
                             progress=lambda d, t: print(f"\r  {d}/{t} 页", end=""))
             print()
             if out:

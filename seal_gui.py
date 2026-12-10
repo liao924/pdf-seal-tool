@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pymupdf
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -26,7 +26,7 @@ import seal_pdf
 from seal_pdf import SealSettings
 
 APP_NAME = "PDF 骑缝章"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 BG = "#eef1f5"
 CARD = "#ffffff"
 TEXT = "#202533"
@@ -61,6 +61,9 @@ class App:
         self.page_counts = {}
         self.seal_path = None
         self.seal_img = None
+        self.seal_assign = {}      # pdf Path -> 印章路径
+        self.assign_imgs = {}      # 印章路径 -> 已处理的 RGBA
+        self.presets = {}          # 方案名 -> 参数字典
         self.seal_cache = {}
         self.strip_cache = {}
         self.sel_idx = 0
@@ -72,6 +75,7 @@ class App:
         self._preview_job = None
         self._thumb_photo = None
         self.outputs = []
+        self.failures = []
 
         self._setup_style()
         self._build_ui()
@@ -208,6 +212,19 @@ class App:
                                  wraplength=220, justify="left")
         self.seal_tip.pack(anchor="w", pady=(6, 0))
 
+        bgrow = tk.Frame(parent, bg=CARD)
+        bgrow.pack(fill="x", padx=pad, pady=(8, 0))
+        tk.Label(bgrow, text="印章背景", bg=CARD, fg=TEXT, font=FONT).pack(
+            side="left")
+        self.v_seal_bg = tk.StringVar(value="自动去白底")
+        bgcb = ttk.Combobox(bgrow, textvariable=self.v_seal_bg, state="readonly",
+                            width=11,
+                            values=["自动去白底", "去白底", "仅保留红色", "不处理"])
+        bgcb.pack(side="left", padx=(8, 0))
+        bgcb.bind("<<ComboboxSelected>>", self.on_seal_bg)
+        tk.Label(bgrow, text="（白底/照片章可自动变透明）", bg=CARD, fg=MUTED,
+                 font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(6, 0))
+
         ttk.Separator(parent, orient="horizontal").pack(fill="x", padx=pad,
                                                         pady=12)
 
@@ -246,6 +263,12 @@ class App:
                           ("清空", self.clear_files)):
             ttk.Button(btns, text=text, style="Tool.TButton",
                        width=7, command=cmd).pack(side="left", padx=(0, 6))
+        btns2 = tk.Frame(parent, bg=CARD)
+        btns2.pack(fill="x", padx=pad, pady=(6, 0))
+        ttk.Button(btns2, text="为选中指定印章…", style="Tool.TButton",
+                   command=self.assign_seal).pack(side="left")
+        ttk.Button(btns2, text="恢复默认章", style="Tool.TButton",
+                   command=self.clear_assign).pack(side="left", padx=(6, 0))
         tk.Label(parent, text="也可以把 PDF、文件夹或印章图片直接拖进窗口",
                  bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(
             anchor="w", padx=pad, pady=(6, 0))
@@ -254,8 +277,19 @@ class App:
                                                         pady=12)
 
         # ---- 参数 ----
-        tk.Label(parent, text="盖章设置", bg=CARD, fg=TEXT,
-                 font=FONT_B).pack(anchor="w", padx=pad)
+        phdr = tk.Frame(parent, bg=CARD)
+        phdr.pack(fill="x", padx=pad)
+        tk.Label(phdr, text="盖章设置", bg=CARD, fg=TEXT,
+                 font=FONT_B).pack(side="left")
+        ttk.Button(phdr, text="删除", style="Tool.TButton", width=4,
+                   command=self.del_preset).pack(side="right")
+        ttk.Button(phdr, text="保存方案", style="Tool.TButton", width=7,
+                   command=self.save_preset).pack(side="right", padx=(0, 4))
+        self.v_preset = tk.StringVar()
+        self.preset_cb = ttk.Combobox(phdr, textvariable=self.v_preset,
+                                      state="readonly", width=12)
+        self.preset_cb.pack(side="right", padx=(0, 6))
+        self.preset_cb.bind("<<ComboboxSelected>>", self.apply_preset)
         grid = tk.Frame(parent, bg=CARD)
         grid.pack(fill="x", padx=pad, pady=(8, 0))
         grid.columnconfigure(2, weight=1)
@@ -350,6 +384,22 @@ class App:
         self.out_entry.state(["disabled"])
         self.browse_btn.state(["disabled"])
 
+        # ---- 文件名模板 ----
+        trow = tk.Frame(parent, bg=CARD)
+        trow.pack(fill="x", padx=pad, pady=(10, 0))
+        tk.Label(trow, text="文件名", bg=CARD, fg=TEXT, font=FONT).pack(
+            side="left")
+        self.v_template = tk.StringVar(value="{name}_骑缝章")
+        self.tmpl_cb = ttk.Combobox(
+            trow, textvariable=self.v_template, width=22,
+            values=["{name}_骑缝章", "{name}_已盖章", "{name}_已盖章_{date}",
+                    "{index}_{name}", "{name}_{seal}"])
+        self.tmpl_cb.pack(side="left", padx=(8, 0), fill="x", expand=True)
+        tk.Label(parent, text="占位符：{name} 原名  {date} 日期  "
+                              "{index} 序号  {seal} 印章名",
+                 bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(
+            anchor="w", padx=pad, pady=(4, 0))
+
     def _build_right(self, parent):
         bar = tk.Frame(parent, bg=CARD)
         bar.pack(fill="x", padx=14, pady=(12, 6))
@@ -389,6 +439,10 @@ class App:
         self.v_opacity.set(cfg.get("opacity", 1.0))
         self.op_lab.config(text=f"{int(self.v_opacity.get() * 100)}%")
         self.v_reverse.set(cfg.get("reverse", False))
+        self.v_seal_bg.set(cfg.get("seal_bg", "自动去白底"))
+        self.v_template.set(cfg.get("template", "{name}_骑缝章"))
+        self.presets = cfg.get("presets", {}) or {}
+        self._refresh_preset_list()
         self.v_outdir.set(cfg.get("outdir", ""))
         self.v_custom_out.set(bool(cfg.get("outdir")))
         if cfg.get("outdir"):
@@ -401,6 +455,9 @@ class App:
                    margin=self.v_margin.get(), pos=self.v_pos.get(),
                    group=self.v_group.get(), opacity=self.v_opacity.get(),
                    reverse=self.v_reverse.get(),
+                   seal_bg=self.v_seal_bg.get(),
+                   template=self.v_template.get(),
+                   presets=self.presets,
                    outdir=outdir)
         try:
             CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -408,6 +465,62 @@ class App:
                                    "utf-8")
         except Exception:
             pass
+
+    # ---------------- 方案 ----------------
+    def _refresh_preset_list(self):
+        self.preset_cb["values"] = sorted(self.presets)
+
+    def _collect_params(self):
+        return dict(side=self.v_side.get(), size=self.v_size.get(),
+                    margin=self.v_margin.get(), pos=self.v_pos.get(),
+                    group=self.v_group.get(), opacity=self.v_opacity.get(),
+                    reverse=self.v_reverse.get(),
+                    template=self.v_template.get())
+
+    def save_preset(self):
+        name = simpledialog.askstring("保存方案", "方案名称：", parent=self.root)
+        if not name:
+            return
+        name = name.strip()
+        if not name:
+            return
+        self.presets[name] = self._collect_params()
+        self._refresh_preset_list()
+        self.v_preset.set(name)
+        self._save_config()
+        self.status.config(text=f"已保存方案「{name}」")
+
+    def del_preset(self):
+        name = self.v_preset.get()
+        if not name or name not in self.presets:
+            messagebox.showinfo("提示", "请先在下拉框中选择要删除的方案。")
+            return
+        if not messagebox.askyesno("删除方案", f"确定删除方案「{name}」？"):
+            return
+        self.presets.pop(name, None)
+        self.v_preset.set("")
+        self._refresh_preset_list()
+        self._save_config()
+        self.status.config(text=f"已删除方案「{name}」")
+
+    def apply_preset(self, _=None):
+        name = self.v_preset.get()
+        p = self.presets.get(name)
+        if not p:
+            return
+        self.v_side.set(p.get("side", self.v_side.get()))
+        self.v_size.set(str(p.get("size", self.v_size.get())))
+        self.v_margin.set(str(p.get("margin", self.v_margin.get())))
+        self.v_pos.set(float(p.get("pos", self.v_pos.get())))
+        self.pos_lab.config(text=f"{int(float(self.v_pos.get()) * 100)}%")
+        self.v_group.set(str(p.get("group", self.v_group.get())))
+        self.v_opacity.set(float(p.get("opacity", self.v_opacity.get())))
+        self.op_lab.config(text=f"{int(float(self.v_opacity.get()) * 100)}%")
+        self.v_reverse.set(bool(p.get("reverse", False)))
+        if p.get("template"):
+            self.v_template.set(p["template"])
+        self.schedule_preview()
+        self.status.config(text=f"已应用方案「{name}」")
 
     # ---------------- 事件 ----------------
     def on_pos(self, _=None):
@@ -480,7 +593,7 @@ class App:
             existing.add(key)
             self.pdfs.append(p)
             self.page_counts[p] = n
-            self.listbox.insert("end", f"  {p.name}    ·  {n} 页")
+            self.listbox.insert("end", self._list_label(p))
             added += 1
         if added:
             self.sel_idx = len(self.pdfs) - 1 if not self.listbox.curselection() \
@@ -497,6 +610,7 @@ class App:
         for i in reversed(sel):
             p = self.pdfs.pop(i)
             self.page_counts.pop(p, None)
+            self.seal_assign.pop(str(p.resolve()).lower(), None)
             self.listbox.delete(i)
         if self.pdfs:
             self.sel_idx = min(self.sel_idx, len(self.pdfs) - 1)
@@ -508,8 +622,58 @@ class App:
     def clear_files(self):
         self.pdfs.clear()
         self.page_counts.clear()
+        self.seal_assign.clear()
         self.listbox.delete(0, "end")
         self._update_count()
+        self.schedule_preview()
+
+    def _list_label(self, p):
+        n = self.page_counts.get(p, 0)
+        mark = "  ✱ 单独印章" if str(p.resolve()).lower() in self.seal_assign else ""
+        return f"  {p.name}    ·  {n} 页{mark}"
+
+    def _refresh_list_labels(self):
+        for i, p in enumerate(self.pdfs):
+            self.listbox.delete(i)
+            self.listbox.insert(i, self._list_label(p))
+        if self.pdfs:
+            self.listbox.selection_clear(0, "end")
+            self.listbox.selection_set(min(self.sel_idx, len(self.pdfs) - 1))
+
+    def assign_seal(self):
+        sel = list(self.listbox.curselection())
+        if not sel:
+            messagebox.showinfo("提示", "请先在列表中选择要指定印章的 PDF。")
+            return
+        path = filedialog.askopenfilename(
+            title="选择该文件使用的印章",
+            filetypes=[("图片", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff"),
+                       ("所有文件", "*.*")])
+        if not path:
+            return
+        try:
+            seal_pdf.load_seal(path)
+        except Exception as e:
+            messagebox.showerror("无法读取图片", str(e))
+            return
+        for i in sel:
+            self.seal_assign[str(self.pdfs[i].resolve()).lower()] = path
+        self._refresh_list_labels()
+        self.strip_cache.clear()
+        self.status.config(text=f"已为 {len(sel)} 个文件指定印章：{Path(path).name}")
+        self.schedule_preview()
+
+    def clear_assign(self):
+        sel = list(self.listbox.curselection())
+        if not sel:
+            self.seal_assign.clear()
+            self.status.config(text="已恢复所有文件使用默认印章")
+        else:
+            for i in sel:
+                self.seal_assign.pop(str(self.pdfs[i].resolve()).lower(), None)
+            self.status.config(text="已恢复所选文件使用默认印章")
+        self._refresh_list_labels()
+        self.strip_cache.clear()
         self.schedule_preview()
 
     def _update_count(self):
@@ -584,24 +748,57 @@ class App:
 
     def set_seal(self, path):
         try:
-            img = seal_pdf.load_seal(path)
+            seal_pdf.load_seal(path)
         except Exception as e:
             messagebox.showerror("无法读取图片", str(e))
             return
         self.seal_path = str(path)
-        self.seal_img = img
+        self.seal_img = True
         self.seal_cache.clear()
         self.strip_cache.clear()
+        img = self.current_seal()
         self._show_thumb(img)
         self.seal_tip.config(text=self._seal_caption(str(path), img))
         self.schedule_preview()
 
-    @staticmethod
-    def _seal_caption(path, img):
+    BG_MODES = {"自动去白底": "auto", "去白底": "white",
+                "仅保留红色": "red", "不处理": "none"}
+
+    def _seal_mode(self):
+        return self.BG_MODES.get(self.v_seal_bg.get(), "auto")
+
+    def on_seal_bg(self, _=None):
+        self.seal_cache.clear()
+        self.strip_cache.clear()
+        if self.seal_path:
+            img = self.current_seal()
+            self._show_thumb(img)
+            self.seal_tip.config(text=self._seal_caption(self.seal_path, img))
+        self.schedule_preview()
+
+    def _processed(self, path, opacity=None):
+        """加载并处理（背景/不透明度）印章图片，带缓存。"""
+        if opacity is None:
+            opacity = round(float(self.v_opacity.get()), 2)
+        mode = self._seal_mode()
+        key = (str(path), mode, opacity)
+        if key not in self.seal_cache:
+            if len(self.seal_cache) > 16:
+                self.seal_cache.clear()
+                self.strip_cache.clear()
+            img = seal_pdf.prepare_seal(seal_pdf.load_seal(path), mode=mode)
+            if opacity < 1.0:
+                a = img.getchannel("A").point(lambda v: int(v * opacity))
+                img.putalpha(a)
+            self.seal_cache[key] = img
+        return self.seal_cache[key]
+
+    def _seal_caption(self, path, img):
         name = Path(path).name
         if len(name) > 26:
             name = name[:23] + "…"
-        return f"{name}\n{img.width} × {img.height}"
+        mode = "" if self._seal_mode() == "none" else f"\n{self.v_seal_bg.get()}"
+        return f"{name}\n{img.width} × {img.height}{mode}"
 
     def _show_thumb(self, img):
         t = img.copy()
@@ -612,16 +809,17 @@ class App:
         self.seal_box.config(image=self._thumb_photo, text="", width=0, height=0)
 
     def current_seal(self):
-        """按当前不透明度返回印章图片。"""
-        if not self.seal_img:
+        """按当前背景处理与不透明度返回默认印章图片。"""
+        if not self.seal_path:
             return None
-        op = round(float(self.v_opacity.get()), 2)
-        key = (self.seal_path, op)
-        if key not in self.seal_cache:
-            if len(self.seal_cache) > 8:
-                self.seal_cache.clear()
-            self.seal_cache[key] = seal_pdf.load_seal(self.seal_path, op)
-        return self.seal_cache[key]
+        return self._processed(self.seal_path)
+
+    def seal_for(self, pdf):
+        """返回某份 PDF 应使用的印章图片（优先单独指定）。"""
+        sp = self.seal_assign.get(str(Path(pdf).resolve()).lower())
+        if sp:
+            return self._processed(sp)
+        return self.current_seal()
 
     # ---------------- 参数 ----------------
     def build_cfg(self):
@@ -638,6 +836,7 @@ class App:
             group=max(0, num(self.v_group, 0, int)),
             reverse=bool(self.v_reverse.get()),
             opacity=min(1.0, max(0.0, float(self.v_opacity.get()))),
+            template=self.v_template.get().strip(),
         )
 
     # ---------------- 预览 ----------------
@@ -669,7 +868,7 @@ class App:
             n = doc.page_count
             self.page_idx = max(0, min(self.page_idx, n - 1))
             self.page_lab.config(text=f"第 {self.page_idx + 1} / {n} 页")
-            seal = self.current_seal()
+            seal = self.seal_for(pdf)
             if seal:
                 seal_pdf.stamp_single_page(doc, self.page_idx, seal,
                                            self.build_cfg(), self.strip_cache)
@@ -706,7 +905,7 @@ class App:
         if not self.pdfs:
             messagebox.showinfo("提示", "请先添加要处理的 PDF 文件。")
             return
-        if not self.seal_img:
+        if not self.seal_path and not self.seal_assign:
             messagebox.showinfo("提示", "请先选择印章图片。")
             return
         if self.v_custom_out.get() and not self.v_outdir.get().strip():
@@ -716,19 +915,19 @@ class App:
         self.running = True
         self.stop_flag = False
         self.outputs = []
+        self.failures = []
         self.progress["value"] = 0
         self.start_btn.config(text="停止", style="Stop.TButton", state="normal")
         self.status.config(text="正在准备…")
         cfg = self.build_cfg()
-        seal = self.current_seal()
         outdir = Path(self.v_outdir.get().strip()) \
             if self.v_custom_out.get() else None
         pdfs = list(self.pdfs)
-        threading.Thread(target=self._worker, args=(cfg, seal, pdfs, outdir),
+        threading.Thread(target=self._worker, args=(cfg, pdfs, outdir),
                          daemon=True).start()
         self.root.after(80, self._poll)
 
-    def _worker(self, cfg, seal, pdfs, outdir):
+    def _worker(self, cfg, pdfs, outdir):
         ok = fail = 0
         total = len(pdfs)
         try:
@@ -742,10 +941,14 @@ class App:
                     self.q.put(("progress", base + (d / max(t, 1)) * (100 / total)))
 
                 try:
+                    seal = self.seal_for(pdf)
+                    if seal is None:
+                        raise RuntimeError("未选择印章")
                     out = seal_pdf.stamp_pdf(
                         pdf, seal, cfg, outdir or pdf.parent,
                         cache=None, progress=prog,
-                        should_stop=lambda: self.stop_flag)
+                        should_stop=lambda: self.stop_flag,
+                        index=i + 1, seal_name=self._seal_name_for(pdf))
                     if out:
                         ok += 1
                         self.outputs.append(out)
@@ -754,12 +957,17 @@ class App:
                         self.q.put(("log", f"已取消：{pdf.name}"))
                 except Exception as e:
                     fail += 1
+                    self.failures.append((pdf.name, str(e)))
                     self.q.put(("log", f"失败：{pdf.name} — {e}"))
         except Exception:
             self.q.put(("log", traceback.format_exc()))
             fail += 1
         finally:
-            self.q.put(("done", ok, fail, self.stop_flag))
+            self.q.put(("done", ok, fail, self.stop_flag, list(self.failures)))
+
+    def _seal_name_for(self, pdf):
+        return self.seal_assign.get(str(Path(pdf).resolve()).lower()) \
+            or self.seal_path or ""
 
     def _poll(self):
         try:
@@ -773,13 +981,13 @@ class App:
                 elif kind == "log":
                     self.status.config(text=msg[1])
                 elif kind == "done":
-                    self._finish(msg[1], msg[2], msg[3])
+                    self._finish(msg[1], msg[2], msg[3], msg[4])
         except queue.Empty:
             pass
         if self.running:
             self.root.after(80, self._poll)
 
-    def _finish(self, ok, fail, stopped):
+    def _finish(self, ok, fail, stopped, failures):
         self.running = False
         self.progress["value"] = 100 if not stopped else self.progress["value"]
         self.start_btn.config(text="开始盖章", style="Accent.TButton",
@@ -788,7 +996,11 @@ class App:
             self.status.config(text=f"已停止，完成 {ok} 份")
             return
         self.status.config(text=f"完成 {ok} 份" + (f"，失败 {fail} 份" if fail else ""))
-        if ok:
+
+        if fail:
+            self.failures = failures
+            self._show_failures(ok)
+        elif ok:
             d = self.outputs[0].parent
             if messagebox.askyesno("盖章完成",
                                    f"成功处理 {ok} 份文件。\n\n是否打开输出目录？"):
@@ -796,8 +1008,27 @@ class App:
                     os.startfile(d)
                 except Exception:
                     pass
-        elif fail:
-            messagebox.showerror("处理失败", "所有文件都处理失败，请检查文件是否被占用。")
+
+    def _show_failures(self, ok):
+        lines = [f"· {name}：{msg}" for name, msg in self.failures[:15]]
+        more = len(self.failures) - 15
+        if more > 0:
+            lines.append(f"…… 还有 {more} 个")
+        detail = "\n".join(lines)
+        head = f"成功 {ok} 份，失败 {len(self.failures)} 份。\n\n失败列表：\n{detail}"
+        if messagebox.askyesno("部分文件失败", head + "\n\n是否保存失败清单？"):
+            path = filedialog.asksaveasfilename(
+                title="保存失败清单", defaultextension=".txt",
+                initialfile="盖章失败清单.txt",
+                filetypes=[("文本文件", "*.txt")])
+            if path:
+                try:
+                    Path(path).write_text(
+                        "\n".join(f"{n}\t{m}" for n, m in self.failures),
+                        encoding="utf-8")
+                    self.status.config(text=f"失败清单已保存：{path}")
+                except Exception as e:
+                    messagebox.showerror("保存失败", str(e))
 
     # ---------------- 关闭 ----------------
     def on_close(self):
@@ -840,11 +1071,7 @@ def main():
             seals.sort(key=lambda p: (("alpha" not in p.name.lower()),
                                       -p.stat().st_size))
             if seals:
-                img = seal_pdf.load_seal(str(seals[0]))
-                app.seal_path = str(seals[0])
-                app.seal_img = img
-                app._show_thumb(img)
-                app.seal_tip.config(text=App._seal_caption(str(seals[0]), img))
+                app.set_seal(str(seals[0]))
 
         def shot():
             root.update()
