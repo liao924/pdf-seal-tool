@@ -7,3 +7,7 @@ venv/
 *.log
 *.spec
 .tmp/
+
+# 本地业务样例与根目录旧构建产物（勿提交）
+/PDF/
+/PDF骑缝章.exe
