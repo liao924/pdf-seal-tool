@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test:web": "node --test tests/pwa_core.test.mjs"
+    "test:web": "node --test tests/pwa_core.test.mjs",
+    "deploy:cf": "npx --yes wrangler@3 pages deploy docs --project-name pdf-seal-web --branch main --commit-dirty=true"
   }
 }

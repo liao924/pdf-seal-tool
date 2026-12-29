@@ -243,6 +243,19 @@ node --test tests/pwa_core.test.mjs
 python tests/pwa_render_check.py
 ```
 
+手机离线网页版部署（改动 `docs/` 后）：
+
+```bat
+:: 主入口：GitHub Pages，推送 main 即自动更新（Pages 源设为 main /docs）
+:: 备用入口：Cloudflare Pages（首次使用先 npx wrangler@3 login）
+npm run deploy:cf
+```
+
+> 必须用钉住的 `wrangler@3`：新版 wrangler 会把项目建成 Workers（`*.workers.dev`），
+> 该域名目前国内直连不可达且本项目会返回 500。
+> 另外 `docs/sw.js` 的 `CACHE` 版本号要在改动 `docs/` 资源后手动加一，
+> 否则已添加到主屏幕的设备会继续使用旧缓存。
+
 打包（一条命令同时生成便携版与安装版）：
 
 ```bat
