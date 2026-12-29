@@ -159,5 +159,138 @@ class TestStampPdf(unittest.TestCase):
             self.assertTrue(name.exists())
 
 
+class TestParsePages(unittest.TestCase):
+    def test_empty_means_all(self):
+        self.assertEqual(sp.parse_pages("", 4), [0, 1, 2, 3])
+        self.assertEqual(sp.parse_pages("全部", 3), [0, 1, 2])
+
+    def test_ranges_and_list(self):
+        self.assertEqual(sp.parse_pages("1-3,5", 8), [0, 1, 2, 4])
+        self.assertEqual(sp.parse_pages("2，4、6", 8), [1, 3, 5])
+        self.assertEqual(sp.parse_pages("8-", 10), [7, 8, 9])
+        self.assertEqual(sp.parse_pages("-3", 5), [0, 1, 2])
+
+    def test_out_of_range_clamped(self):
+        self.assertEqual(sp.parse_pages("2-9", 4), [1, 2, 3])
+        self.assertEqual(sp.parse_pages("9", 4), [])
+
+    def test_invalid(self):
+        for bad in ("abc", "0", "3-1", "1-2-x"):
+            with self.assertRaises(ValueError):
+                sp.parse_pages(bad, 5)
+
+    def test_groups_on_selected_pages(self):
+        self.assertEqual(sp.page_groups(10, 3, [0, 1, 2, 5, 6]),
+                         [[0, 1, 2], [5, 6]])
+        self.assertEqual(sp.page_groups(10, 0, [0, 2]), [[0, 2]])
+        self.assertEqual(sp.page_groups(10, 0, []), [])
+
+
+class TestV13Features(unittest.TestCase):
+    def _setup(self, d, pages=4):
+        src = d / "seal.png"
+        make_seal().save(src)
+        name = d / "doc.pdf"
+        make_pdf(name, pages)
+        return name, sp.load_seal(src)
+
+    def test_pages_selected_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            name, seal = self._setup(d, 4)
+            cfg = sp.SealSettings(pages="2-3")
+            out = sp.stamp_pdf(name, seal, cfg, d / "out")
+            doc = pymupdf.open(out)
+            counts = [len(doc[i].get_images()) for i in range(4)]
+            doc.close()
+            self.assertEqual(counts, [0, 1, 1, 0])
+
+    def test_pages_no_match_raises(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            name, seal = self._setup(d, 2)
+            with self.assertRaises(RuntimeError):
+                sp.stamp_pdf(name, seal, sp.SealSettings(pages="5"), d / "out")
+
+    def test_duplex_alternates_side(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            name, seal = self._setup(d, 4)
+            cfg = sp.SealSettings(size=40, duplex=True, side="right")
+            out = sp.stamp_pdf(name, seal, cfg, d / "out")
+            doc = pymupdf.open(out)
+            width = doc[0].rect.width
+            rects = []
+            for i in range(4):
+                img = doc[i].get_images()[0]
+                rects.append(doc[i].get_image_rects(img[0])[0])
+            doc.close()
+            # 第 1、3 页贴右边；第 2、4 页自动换到左边
+            self.assertAlmostEqual(rects[0].x1, width, delta=1)
+            self.assertAlmostEqual(rects[2].x1, width, delta=1)
+            self.assertAlmostEqual(rects[1].x0, 0, delta=1)
+            self.assertAlmostEqual(rects[3].x0, 0, delta=1)
+
+    def test_on_exists_rename(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            name, seal = self._setup(d, 1)
+            cfg = sp.SealSettings()
+            first = sp.stamp_pdf(name, seal, cfg, d / "out")
+            second = sp.stamp_pdf(name, seal, cfg, d / "out")
+            third = sp.stamp_pdf(name, seal, cfg, d / "out")
+            self.assertEqual([first.name, second.name, third.name],
+                             ["doc_骑缝章.pdf", "doc_骑缝章_1.pdf",
+                              "doc_骑缝章_2.pdf"])
+
+    def test_on_exists_overwrite(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            name, seal = self._setup(d, 1)
+            out = d / "out"
+            out.mkdir()
+            target = out / "doc_骑缝章.pdf"
+            target.write_bytes(b"old")
+            res = sp.stamp_pdf(name, seal,
+                               sp.SealSettings(on_exists="overwrite"), out)
+            self.assertEqual(res, target)
+            self.assertGreater(target.stat().st_size, 100)
+
+    def test_on_exists_skip(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            name, seal = self._setup(d, 1)
+            out = d / "out"
+            sp.stamp_pdf(name, seal, sp.SealSettings(), out)
+            with self.assertRaises(sp.SealSkipped):
+                sp.stamp_pdf(name, seal, sp.SealSettings(on_exists="skip"),
+                             out)
+            self.assertEqual(sorted(p.name for p in out.iterdir()),
+                             ["doc_骑缝章.pdf"])
+
+    def test_skip_never_touches_source(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            name, seal = self._setup(d, 1)
+            with self.assertRaises(sp.SealSkipped):
+                sp.stamp_pdf(name, seal,
+                             sp.SealSettings(template="{name}",
+                                             on_exists="skip"), d)
+            self.assertTrue(name.exists())
+
+
+class TestCollectRecursive(unittest.TestCase):
+    def test_subdirs(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            make_pdf(p / "top.pdf")
+            (p / "sub").mkdir()
+            make_pdf(p / "sub" / "inner.pdf")
+            flat = {f.name for f in sp.collect_pdfs([str(p)])}
+            deep = {f.name for f in sp.collect_pdfs([str(p)], recursive=True)}
+            self.assertEqual(flat, {"top.pdf"})
+            self.assertEqual(deep, {"top.pdf", "inner.pdf"})
+
+
 if __name__ == "__main__":
     unittest.main()

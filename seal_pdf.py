@@ -11,6 +11,7 @@
     python seal_pdf.py 合同1.pdf 合同2.pdf -s 公章.png
     python seal_pdf.py D:\\合同 -s 公章.png --size 40 --pos 0.35
     python seal_pdf.py 标书.pdf -s 公章.png --group 20 --side left --reverse
+    python seal_pdf.py 合同.pdf -s 公章.png --pages "1-3,5" --duplex
 """
 
 import argparse
@@ -42,14 +43,23 @@ class SealSettings:
     suffix: str = "_骑缝章"
     template: str = ""       # 输出文件名模板，非空时优先于 suffix
                              # 占位符：{name} {date} {index} {seal}
+    pages: str = ""          # 页码范围，如 "1-3,5,8-"；空 = 全部页
+    duplex: bool = False     # 双面打印：偶数页自动贴到另一侧页边
+    on_exists: str = "rename"  # 目标文件已存在：rename 自动重命名 /
+                               # overwrite 覆盖 / skip 跳过
 
 
-def collect_pdfs(items):
+class SealSkipped(RuntimeError):
+    """目标文件已存在且 on_exists=skip 时抛出，便于界面单独统计。"""
+
+
+def collect_pdfs(items, recursive=False):
     files = []
     for item in items:
         p = Path(item)
         if p.is_dir():
-            files.extend(sorted(x for x in p.iterdir()
+            it = p.rglob("*") if recursive else p.iterdir()
+            files.extend(sorted(x for x in it
                                 if x.is_file() and x.suffix.lower() == ".pdf"))
         elif p.is_file():
             files.append(p)
@@ -138,10 +148,52 @@ def prepare_seal(img, mode="auto", threshold=236):
     return remove_white_background(img, threshold=threshold)
 
 
-def page_groups(total, group):
-    order = list(range(total))
+def parse_pages(spec, total):
+    """解析页码范围，返回排序去重后的 0 起始页索引列表。
+
+    spec 为空 / "all" / "全部" 时返回全部页。支持 "1-3,5,8-"、
+    "1,3"、中文逗号/顿号/空格分隔；"8-" 表示第 8 页到最后一页，
+    "-3" 表示第 1~3 页。超出总页数的部分自动忽略。
+    """
+    if not spec or str(spec).strip().lower() in ("", "all", "全部", "*"):
+        return list(range(total))
+    text = str(spec).strip()
+    for ch in ("，", "、", "；", ";", " ", "\t"):
+        text = text.replace(ch, ",")
+    chosen = set()
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d*)\s*[-~—至]\s*(\d*)", part)
+        if m:
+            if not m.group(1) and not m.group(2):
+                raise ValueError(f"无法识别的页码：{part}")
+            a = int(m.group(1)) if m.group(1) else 1
+            b = int(m.group(2)) if m.group(2) else total
+            if a < 1 or b < 1:
+                raise ValueError(f"页码从 1 开始：{part}")
+            if a > b:
+                raise ValueError(f"起始页大于结束页：{part}")
+            start, end = a - 1, b
+        elif part.isdigit():
+            n = int(part)
+            if n < 1:
+                raise ValueError(f"页码从 1 开始：{part}")
+            start, end = n - 1, n
+        else:
+            raise ValueError(f"无法识别的页码：{part}")
+        chosen.update(range(start, min(total, end)))
+    return sorted(chosen)
+
+
+def page_groups(total, group, pages=None):
+    """按 group 把要盖章的页分组；pages 为 None 时使用全部页。"""
+    order = list(range(total)) if pages is None else list(pages)
+    if not order:
+        return []
     if group and group > 0:
-        return [order[i:i + group] for i in range(0, total, group)]
+        return [order[i:i + group] for i in range(0, len(order), group)]
     return [order]
 
 
@@ -194,7 +246,15 @@ def get_strips(seal_img, n, reverse=False, cache=None):
     return strips
 
 
-def place_strip(page, strip, cfg: SealSettings, n_strips, seal_img):
+def _page_side(cfg: SealSettings, pno):
+    """返回该页（0 起始页号）实际使用的页边；双面打印时偶数页换到对侧。"""
+    side = cfg.side
+    if cfg.duplex and pno % 2 == 1:
+        side = "left" if side == "right" else "right"
+    return side
+
+
+def place_strip(page, strip, cfg: SealSettings, n_strips, seal_img, side=None):
     """在单页的页边上贴第 i 条骑缝章。"""
     img_w, img_h = seal_img.size
     seal_h = cfg.size * MM
@@ -204,7 +264,7 @@ def place_strip(page, strip, cfg: SealSettings, n_strips, seal_img):
     top = pr.y0 + (pr.height - seal_h) * cfg.pos
     top = max(pr.y0, min(top, pr.y1 - seal_h))
     sw = seal_w / n_strips
-    if cfg.side == "right":
+    if (side or cfg.side) == "right":
         x_edge = pr.x1 - cfg.margin * MM
         rect = pymupdf.Rect(x_edge - sw, top, x_edge, top + seal_h)
     else:
@@ -216,16 +276,20 @@ def place_strip(page, strip, cfg: SealSettings, n_strips, seal_img):
 
 def stamp_document(doc, seal_img, cfg: SealSettings, cache=None,
                    progress=None, should_stop=None):
-    """给已打开的文档所有页盖章；返回实际处理的页数。"""
-    total = doc.page_count
+    """给已打开的文档在所选页上盖章；返回实际处理的页数。"""
+    pages = parse_pages(cfg.pages, doc.page_count)
+    if not pages:
+        raise RuntimeError("没有符合页码范围的页面")
+    total = len(pages)
     done = 0
-    for group in page_groups(total, cfg.group):
+    for group in page_groups(doc.page_count, cfg.group, pages):
         n = len(group)
         strips = get_strips(seal_img, n, cfg.reverse, cache)
         for idx, pno in enumerate(group):
             if should_stop and should_stop():
                 return done
-            place_strip(doc[pno], strips[idx], cfg, n, seal_img)
+            place_strip(doc[pno], strips[idx], cfg, n, seal_img,
+                        side=_page_side(cfg, pno))
             done += 1
             if progress:
                 progress(done, total)
@@ -234,19 +298,53 @@ def stamp_document(doc, seal_img, cfg: SealSettings, cache=None,
 
 def stamp_single_page(doc, pno, seal_img, cfg: SealSettings, cache=None):
     """只给某一页盖章，用于界面预览。"""
-    for group in page_groups(doc.page_count, cfg.group):
+    try:
+        pages = parse_pages(cfg.pages, doc.page_count)
+    except ValueError:
+        return
+    for group in page_groups(doc.page_count, cfg.group, pages):
         if pno in group:
             n = len(group)
             idx = group.index(pno)
             strips = get_strips(seal_img, n, cfg.reverse, cache)
-            place_strip(doc[pno], strips[idx], cfg, n, seal_img)
+            place_strip(doc[pno], strips[idx], cfg, n, seal_img,
+                        side=_page_side(cfg, pno))
             return
+
+
+def _next_free_path(out, src_path):
+    """在 out 基础上加 _1、_2… 直到不与已有文件或源文件冲突。"""
+    base = out.stem
+    k = 1
+    while out.exists() or out.resolve() == src_path:
+        out = out.with_name(f"{base}_{k}{out.suffix}")
+        k += 1
+    return out
 
 
 def stamp_pdf(pdf_path, seal_img, cfg: SealSettings, outdir, cache=None,
               progress=None, should_stop=None, index=1, seal_name="",
               password=None):
-    """处理单个 PDF，成功返回输出路径，被取消返回 None。"""
+    """处理单个 PDF，成功返回输出路径，被取消返回 None。
+
+    目标文件已存在时按 cfg.on_exists 处理：rename 自动重命名、
+    overwrite 覆盖（但绝不覆盖源文件）、skip 抛出 SealSkipped。
+    """
+    pdf_path = Path(pdf_path)
+    outdir = Path(outdir)
+    src = pdf_path.resolve()
+    out = outdir / output_name(pdf_path.stem, cfg, index, seal_name)
+    policy = (cfg.on_exists or "rename").lower()
+    if out.resolve() == src:
+        if policy == "skip":
+            raise SealSkipped(f"与源文件同名，已跳过：{out.name}")
+        out = _next_free_path(out, src)
+    elif out.exists():
+        if policy == "skip":
+            raise SealSkipped(f"目标文件已存在，已跳过：{out.name}")
+        if policy != "overwrite":
+            out = _next_free_path(out, src)
+
     doc = pymupdf.open(pdf_path)
     try:
         if doc.needs_pass:
@@ -254,14 +352,13 @@ def stamp_pdf(pdf_path, seal_img, cfg: SealSettings, outdir, cache=None,
                 pass
             else:
                 raise RuntimeError("文件有密码，需要提供密码")
+        expected = len(parse_pages(cfg.pages, doc.page_count))
+        if expected == 0:
+            raise RuntimeError("没有符合页码范围的页面")
         done = stamp_document(doc, seal_img, cfg, cache, progress, should_stop)
-        if done < doc.page_count:
+        if done < expected:
             return None
-        outdir = Path(outdir)
         outdir.mkdir(parents=True, exist_ok=True)
-        out = outdir / output_name(Path(pdf_path).stem, cfg, index, seal_name)
-        while out.resolve() == Path(pdf_path).resolve():
-            out = out.with_name(f"{out.stem}_1{out.suffix}")
         doc.save(out, garbage=4, deflate=True)
         return out
     finally:
@@ -289,15 +386,27 @@ def main():
                     default="none",
                     help="印章背景处理：auto 自动去白底 / white 去白底 / "
                          "red 仅保留红色 / none 原样")
+    ap.add_argument("--pages", default="",
+                    help='只盖指定页，如 "1-3,5,8-"；默认全部页')
+    ap.add_argument("--duplex", action="store_true",
+                    help="双面打印：偶数页自动贴到另一侧页边")
+    ap.add_argument("--on-exists", choices=["rename", "overwrite", "skip"],
+                    default="rename",
+                    help="目标文件已存在时：rename 自动重命名（默认）/ "
+                         "overwrite 覆盖 / skip 跳过")
+    ap.add_argument("-r", "--recursive", action="store_true",
+                    help="添加文件夹时递归处理子目录")
     ap.add_argument("--password", help="PDF 打开密码（如有）")
     args = ap.parse_args()
 
     cfg = SealSettings(side=args.side, size=args.size, margin=args.margin,
                        pos=args.pos, group=args.group, reverse=args.reverse,
                        opacity=max(0.0, min(1.0, args.opacity)),
-                       suffix=args.suffix, template=args.name_template)
+                       suffix=args.suffix, template=args.name_template,
+                       pages=args.pages, duplex=args.duplex,
+                       on_exists=args.on_exists)
 
-    pdfs = collect_pdfs(args.pdf)
+    pdfs = collect_pdfs(args.pdf, recursive=args.recursive)
     if not pdfs:
         sys.exit("没有找到可处理的 PDF。")
 
@@ -307,7 +416,7 @@ def main():
         seal_img.putalpha(a)
     base_out = Path(args.outdir) if args.outdir else None
 
-    ok = 0
+    ok = skipped = 0
     for i, pdf in enumerate(pdfs, 1):
         outdir = base_out if base_out else pdf.parent
         try:
@@ -320,10 +429,18 @@ def main():
                 ok += 1
             else:
                 print(f"[取消] {pdf.name}")
+        except SealSkipped as e:
+            print()
+            print(f"[跳过] {pdf.name}: {e}")
+            skipped += 1
         except Exception as e:
+            print()
             print(f"[失败] {pdf.name}: {e}")
 
-    print(f"\n共处理 {ok}/{len(pdfs)} 份。")
+    summary = f"\n共处理 {ok}/{len(pdfs)} 份。"
+    if skipped:
+        summary += f"跳过 {skipped} 份。"
+    print(summary)
 
 
 if __name__ == "__main__":

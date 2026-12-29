@@ -26,7 +26,7 @@ import seal_pdf
 from seal_pdf import SealSettings
 
 APP_NAME = "PDF 骑缝章"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 BG = "#eef1f5"
 CARD = "#ffffff"
 TEXT = "#202533"
@@ -301,6 +301,9 @@ class App:
         self.v_group = tk.StringVar(value="0")
         self.v_opacity = tk.DoubleVar(value=1.0)
         self.v_reverse = tk.BooleanVar(value=False)
+        self.v_pages = tk.StringVar(value="")
+        self.v_duplex = tk.BooleanVar(value=False)
+        self.v_exists = tk.StringVar(value="自动重命名")
 
         def lab(r, c, t, pad=0):
             tk.Label(grid, text=t, bg=CARD, fg=TEXT, font=FONT).grid(
@@ -365,6 +368,33 @@ class App:
                         variable=self.v_reverse,
                         command=self.schedule_preview).pack(anchor="w",
                                                             padx=pad, pady=(6, 0))
+
+        # 页码范围
+        pgrow = tk.Frame(parent, bg=CARD)
+        pgrow.pack(fill="x", padx=pad, pady=(8, 0))
+        tk.Label(pgrow, text="页码范围", bg=CARD, fg=TEXT, font=FONT).pack(
+            side="left")
+        self.pages_entry = ttk.Entry(pgrow, textvariable=self.v_pages, width=16)
+        self.pages_entry.pack(side="left", padx=(8, 0))
+        self.pages_entry.bind("<KeyRelease>", self.schedule_preview)
+        tk.Label(parent, text="留空 = 全部页；多个范围用逗号分隔，如 1-3,5,8-",
+                 bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(
+            anchor="w", padx=pad, pady=(4, 0))
+
+        ttk.Checkbutton(parent, text="双面打印（偶数页自动贴到对侧页边）",
+                        variable=self.v_duplex,
+                        command=self.schedule_preview).pack(anchor="w",
+                                                            padx=pad,
+                                                            pady=(6, 0))
+
+        exrow = tk.Frame(parent, bg=CARD)
+        exrow.pack(fill="x", padx=pad, pady=(6, 0))
+        tk.Label(exrow, text="同名文件", bg=CARD, fg=TEXT, font=FONT).pack(
+            side="left")
+        self.exists_cb = ttk.Combobox(
+            exrow, textvariable=self.v_exists, state="readonly", width=10,
+            values=["自动重命名", "直接覆盖", "跳过"])
+        self.exists_cb.pack(side="left", padx=(8, 0))
 
         # ---- 输出 ----
         tk.Label(parent, text="输出目录", bg=CARD, fg=TEXT,
@@ -439,6 +469,11 @@ class App:
         self.v_opacity.set(cfg.get("opacity", 1.0))
         self.op_lab.config(text=f"{int(self.v_opacity.get() * 100)}%")
         self.v_reverse.set(cfg.get("reverse", False))
+        self.v_pages.set(cfg.get("pages", ""))
+        self.v_duplex.set(bool(cfg.get("duplex", False)))
+        self.v_exists.set(cfg.get("on_exists", "自动重命名"))
+        if self.v_exists.get() not in ("自动重命名", "直接覆盖", "跳过"):
+            self.v_exists.set("自动重命名")
         self.v_seal_bg.set(cfg.get("seal_bg", "自动去白底"))
         self.v_template.set(cfg.get("template", "{name}_骑缝章"))
         self.presets = cfg.get("presets", {}) or {}
@@ -455,6 +490,9 @@ class App:
                    margin=self.v_margin.get(), pos=self.v_pos.get(),
                    group=self.v_group.get(), opacity=self.v_opacity.get(),
                    reverse=self.v_reverse.get(),
+                   pages=self.v_pages.get(),
+                   duplex=self.v_duplex.get(),
+                   on_exists=self.v_exists.get(),
                    seal_bg=self.v_seal_bg.get(),
                    template=self.v_template.get(),
                    presets=self.presets,
@@ -475,6 +513,9 @@ class App:
                     margin=self.v_margin.get(), pos=self.v_pos.get(),
                     group=self.v_group.get(), opacity=self.v_opacity.get(),
                     reverse=self.v_reverse.get(),
+                    pages=self.v_pages.get(),
+                    duplex=self.v_duplex.get(),
+                    on_exists=self.v_exists.get(),
                     template=self.v_template.get())
 
     def save_preset(self):
@@ -517,6 +558,10 @@ class App:
         self.v_opacity.set(float(p.get("opacity", self.v_opacity.get())))
         self.op_lab.config(text=f"{int(float(self.v_opacity.get()) * 100)}%")
         self.v_reverse.set(bool(p.get("reverse", False)))
+        self.v_pages.set(str(p.get("pages", "")))
+        self.v_duplex.set(bool(p.get("duplex", False)))
+        if p.get("on_exists") in ("自动重命名", "直接覆盖", "跳过"):
+            self.v_exists.set(p["on_exists"])
         if p.get("template"):
             self.v_template.set(p["template"])
         self.schedule_preview()
@@ -822,6 +867,9 @@ class App:
         return self.current_seal()
 
     # ---------------- 参数 ----------------
+    EXISTS_MODES = {"自动重命名": "rename", "直接覆盖": "overwrite",
+                    "跳过": "skip"}
+
     def build_cfg(self):
         def num(var, default, cast=float):
             try:
@@ -837,6 +885,9 @@ class App:
             reverse=bool(self.v_reverse.get()),
             opacity=min(1.0, max(0.0, float(self.v_opacity.get()))),
             template=self.v_template.get().strip(),
+            pages=self.v_pages.get().strip(),
+            duplex=bool(self.v_duplex.get()),
+            on_exists=self.EXISTS_MODES.get(self.v_exists.get(), "rename"),
         )
 
     # ---------------- 预览 ----------------
@@ -928,7 +979,7 @@ class App:
         self.root.after(80, self._poll)
 
     def _worker(self, cfg, pdfs, outdir):
-        ok = fail = 0
+        ok = fail = skipped = 0
         total = len(pdfs)
         try:
             for i, pdf in enumerate(pdfs):
@@ -955,6 +1006,9 @@ class App:
                         self.q.put(("log", f"完成：{out.name}"))
                     else:
                         self.q.put(("log", f"已取消：{pdf.name}"))
+                except seal_pdf.SealSkipped as e:
+                    skipped += 1
+                    self.q.put(("log", f"跳过：{pdf.name} — {e}"))
                 except Exception as e:
                     fail += 1
                     self.failures.append((pdf.name, str(e)))
@@ -963,7 +1017,8 @@ class App:
             self.q.put(("log", traceback.format_exc()))
             fail += 1
         finally:
-            self.q.put(("done", ok, fail, self.stop_flag, list(self.failures)))
+            self.q.put(("done", ok, fail, self.stop_flag, list(self.failures),
+                        skipped))
 
     def _seal_name_for(self, pdf):
         return self.seal_assign.get(str(Path(pdf).resolve()).lower()) \
@@ -981,33 +1036,44 @@ class App:
                 elif kind == "log":
                     self.status.config(text=msg[1])
                 elif kind == "done":
-                    self._finish(msg[1], msg[2], msg[3], msg[4])
+                    self._finish(msg[1], msg[2], msg[3], msg[4], msg[5])
         except queue.Empty:
             pass
         if self.running:
             self.root.after(80, self._poll)
 
-    def _finish(self, ok, fail, stopped, failures):
+    def _finish(self, ok, fail, stopped, failures, skipped=0):
         self.running = False
         self.progress["value"] = 100 if not stopped else self.progress["value"]
         self.start_btn.config(text="开始盖章", style="Accent.TButton",
                               state="normal")
         if stopped:
-            self.status.config(text=f"已停止，完成 {ok} 份")
+            text = f"已停止，完成 {ok} 份"
+            if skipped:
+                text += f"，跳过 {skipped} 份"
+            self.status.config(text=text)
             return
-        self.status.config(text=f"完成 {ok} 份" + (f"，失败 {fail} 份" if fail else ""))
+        extra = (f"，跳过 {skipped} 份" if skipped else "") + \
+                (f"，失败 {fail} 份" if fail else "")
+        self.status.config(text=f"完成 {ok} 份" + extra)
 
         if fail:
             self.failures = failures
             self._show_failures(ok)
         elif ok:
             d = self.outputs[0].parent
-            if messagebox.askyesno("盖章完成",
-                                   f"成功处理 {ok} 份文件。\n\n是否打开输出目录？"):
+            msg = f"成功处理 {ok} 份文件。"
+            if skipped:
+                msg += f"\n另有 {skipped} 份因目标文件已存在被跳过。"
+            if messagebox.askyesno("盖章完成", msg + "\n\n是否打开输出目录？"):
                 try:
                     os.startfile(d)
                 except Exception:
                     pass
+        elif skipped:
+            messagebox.showinfo(
+                "已跳过",
+                f"{skipped} 份文件因目标文件已存在被跳过，未生成新文件。")
 
     def _show_failures(self, ok):
         lines = [f"· {name}：{msg}" for name, msg in self.failures[:15]]
