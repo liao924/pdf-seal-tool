@@ -130,7 +130,8 @@ SHA256 校验值，可用于确认下载文件完整。
 
 ## 二、手机离线网页版（PWA）
 
-在手机浏览器打开 **https://liao924.github.io/pdf-seal-tool/**（Android / iPhone 均可）：
+在手机浏览器打开 **https://liao924.github.io/pdf-seal-tool/**（Android / iPhone 均可），
+主地址慢时可试备用地址 **https://pdf-seal-web.pages.dev/**（Cloudflare Pages）：
 
 1. 首次打开后点浏览器菜单「添加到主屏幕」，之后可像 App 一样离线使用；
 2. 选择 PDF（可多选）和印章图片，按需调整「盖章设置」；
