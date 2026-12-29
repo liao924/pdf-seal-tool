@@ -279,6 +279,32 @@ class TestV13Features(unittest.TestCase):
             self.assertTrue(name.exists())
 
 
+class TestTrim(unittest.TestCase):
+    def test_trim_transparent_padding(self):
+        img = Image.new("RGBA", (200, 80), (0, 0, 0, 0))
+        for x in range(50, 150):
+            for y in range(20, 60):
+                img.putpixel((x, y), (200, 30, 30, 255))
+        out = sp.trim_seal(img)
+        self.assertEqual(out.size, (100, 40))
+
+    def test_trim_white_padding(self):
+        out = sp.trim_seal(make_seal())  # 白底 200x80，红色内容 100x40
+        self.assertEqual(out.size, (100, 40))
+
+    def test_trim_full_content_unchanged(self):
+        img = Image.new("RGBA", (100, 50), (200, 30, 30, 255))
+        self.assertEqual(sp.trim_seal(img).size, (100, 50))
+
+    def test_trim_all_transparent_unchanged(self):
+        img = Image.new("RGBA", (60, 60), (0, 0, 0, 0))
+        self.assertEqual(sp.trim_seal(img).size, (60, 60))
+
+    def test_prepare_seal_with_trim(self):
+        out = sp.prepare_seal(make_seal(), "white", trim=True)
+        self.assertEqual(out.size, (100, 40))
+
+
 class TestCollectRecursive(unittest.TestCase):
     def test_subdirs(self):
         with tempfile.TemporaryDirectory() as d:

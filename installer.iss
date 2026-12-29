@@ -1,10 +1,10 @@
 ; PDF 电子骑缝章 安装向导脚本（Inno Setup 6）
 ; 编译：ISCC.exe installer.iss
-; 可覆盖版本：ISCC.exe /DMyAppVersion=1.3.0 installer.iss
+; 可覆盖版本：ISCC.exe /DMyAppVersion=1.4.0 installer.iss
 ; 前置：先运行 python build.py onedir 生成 dist\onedir\PDF骑缝章
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.3.0"
+  #define MyAppVersion "1.4.0"
 #endif
 
 #define MyAppName "PDF 电子骑缝章"

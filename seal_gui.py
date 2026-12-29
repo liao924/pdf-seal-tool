@@ -8,6 +8,7 @@ import queue
 import sys
 import threading
 import traceback
+import webbrowser
 from pathlib import Path
 
 import pymupdf
@@ -23,10 +24,11 @@ except Exception:
 from PIL import Image, ImageTk
 
 import seal_pdf
+import update_check
 from seal_pdf import SealSettings
 
 APP_NAME = "PDF 骑缝章"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 BG = "#eef1f5"
 CARD = "#ffffff"
 TEXT = "#202533"
@@ -71,6 +73,10 @@ class App:
         self.running = False
         self.stop_flag = False
         self.q = queue.Queue()
+        self.update_q = queue.Queue()
+        self._update_checking = False
+        self._update_prompted = set()
+        self._no_update_check = "--self-test" in sys.argv
         self._photo = None
         self._preview_job = None
         self._thumb_photo = None
@@ -83,6 +89,7 @@ class App:
         self._load_config()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(300, self.render_preview)
+        self.root.after(1500, self._auto_check_update)
 
     # ---------------- 样式 ----------------
     def _setup_style(self):
@@ -141,6 +148,9 @@ class App:
                  font=FONT_H).pack(side="left")
         tk.Label(head, text="  批量按页数均分印章，翻页即合为一枚完整的章",
                  bg=BG, fg=MUTED, font=FONT).pack(side="left", pady=(4, 0))
+        ttk.Button(head, text="检查更新", style="Tool.TButton",
+                   command=lambda: self._check_update(manual=True)).pack(
+            side="right")
 
         body = tk.Frame(root, bg=BG)
         body.pack(fill="both", expand=True, padx=20, pady=(4, 8))
@@ -224,6 +234,12 @@ class App:
         bgcb.bind("<<ComboboxSelected>>", self.on_seal_bg)
         tk.Label(bgrow, text="（白底/照片章可自动变透明）", bg=CARD, fg=MUTED,
                  font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(6, 0))
+
+        self.v_trim = tk.BooleanVar(value=True)
+        ttk.Checkbutton(parent, text="自动裁掉印章四周空白（避免分条偏移）",
+                        variable=self.v_trim,
+                        command=self.on_seal_bg).pack(anchor="w", padx=pad,
+                                                      pady=(6, 0))
 
         ttk.Separator(parent, orient="horizontal").pack(fill="x", padx=pad,
                                                         pady=12)
@@ -475,6 +491,7 @@ class App:
         if self.v_exists.get() not in ("自动重命名", "直接覆盖", "跳过"):
             self.v_exists.set("自动重命名")
         self.v_seal_bg.set(cfg.get("seal_bg", "自动去白底"))
+        self.v_trim.set(bool(cfg.get("trim", True)))
         self.v_template.set(cfg.get("template", "{name}_骑缝章"))
         self.presets = cfg.get("presets", {}) or {}
         self._refresh_preset_list()
@@ -494,6 +511,7 @@ class App:
                    duplex=self.v_duplex.get(),
                    on_exists=self.v_exists.get(),
                    seal_bg=self.v_seal_bg.get(),
+                   trim=self.v_trim.get(),
                    template=self.v_template.get(),
                    presets=self.presets,
                    outdir=outdir)
@@ -822,16 +840,18 @@ class App:
         self.schedule_preview()
 
     def _processed(self, path, opacity=None):
-        """加载并处理（背景/不透明度）印章图片，带缓存。"""
+        """加载并处理（背景/裁边/不透明度）印章图片，带缓存。"""
         if opacity is None:
             opacity = round(float(self.v_opacity.get()), 2)
         mode = self._seal_mode()
-        key = (str(path), mode, opacity)
+        trim = bool(self.v_trim.get())
+        key = (str(path), mode, opacity, trim)
         if key not in self.seal_cache:
             if len(self.seal_cache) > 16:
                 self.seal_cache.clear()
                 self.strip_cache.clear()
-            img = seal_pdf.prepare_seal(seal_pdf.load_seal(path), mode=mode)
+            img = seal_pdf.prepare_seal(seal_pdf.load_seal(path), mode=mode,
+                                        trim=trim)
             if opacity < 1.0:
                 a = img.getchannel("A").point(lambda v: int(v * opacity))
                 img.putalpha(a)
@@ -842,8 +862,13 @@ class App:
         name = Path(path).name
         if len(name) > 26:
             name = name[:23] + "…"
-        mode = "" if self._seal_mode() == "none" else f"\n{self.v_seal_bg.get()}"
-        return f"{name}\n{img.width} × {img.height}{mode}"
+        parts = []
+        if self._seal_mode() != "none":
+            parts.append(self.v_seal_bg.get())
+        if self.v_trim.get():
+            parts.append("已裁边")
+        extra = ("\n" + " · ".join(parts)) if parts else ""
+        return f"{name}\n{img.width} × {img.height}{extra}"
 
     def _show_thumb(self, img):
         t = img.copy()
@@ -1095,6 +1120,64 @@ class App:
                     self.status.config(text=f"失败清单已保存：{path}")
                 except Exception as e:
                     messagebox.showerror("保存失败", str(e))
+
+    # ---------------- 检查更新 ----------------
+    def _auto_check_update(self):
+        if self._no_update_check:
+            return
+        self._check_update(manual=False)
+
+    def _check_update(self, manual=False):
+        if self._update_checking:
+            return
+        self._update_checking = True
+        if manual:
+            self.status.config(text="正在检查更新…")
+        threading.Thread(target=self._update_worker, daemon=True).start()
+        self.root.after(150, lambda: self._poll_update(manual))
+
+    def _update_worker(self):
+        self.update_q.put(update_check.fetch_latest())
+
+    def _poll_update(self, manual):
+        try:
+            res = self.update_q.get_nowait()
+        except queue.Empty:
+            self.root.after(150, lambda: self._poll_update(manual))
+            return
+        self._update_checking = False
+        self._handle_update_result(res, manual)
+
+    def _handle_update_result(self, res, manual):
+        if not res or not res.get("ok"):
+            if manual:
+                reason = (res or {}).get("reason")
+                if reason == "unavailable":
+                    messagebox.showinfo(
+                        "检查更新",
+                        "暂时无法从 GitHub 获取版本信息（仓库为私有或接口受限）。\n"
+                        "请前往发布页查看最新版本。")
+                else:
+                    messagebox.showinfo("检查更新", "无法连接更新服务器，请稍后再试。")
+            return
+        tag, url, _notes = res["tag"], res["url"], res.get("notes", "")
+        if update_check.is_newer(tag, APP_VERSION):
+            v = update_check.parse_version(tag)
+            if not manual and v in self._update_prompted:
+                return
+            self._update_prompted.add(v)
+            self.status.config(text=f"发现新版本 {tag}")
+            if messagebox.askyesno(
+                    "发现新版本",
+                    f"当前版本 v{APP_VERSION}，最新版本 {tag}。\n\n"
+                    "是否打开下载页面？"):
+                try:
+                    webbrowser.open(url)
+                except Exception:
+                    pass
+        elif manual:
+            messagebox.showinfo("检查更新",
+                                f"当前已是最新版本（v{APP_VERSION}）。")
 
     # ---------------- 关闭 ----------------
     def on_close(self):

@@ -27,4 +27,4 @@ jobs:
         run: python -m unittest discover -s tests -v
 
       - name: 校验源码可编译
-        run: python -m py_compile seal_gui.py seal_pdf.py
+        run: python -m py_compile seal_gui.py seal_pdf.py update_check.py

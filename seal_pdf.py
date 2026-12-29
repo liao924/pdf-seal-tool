@@ -134,18 +134,38 @@ def keep_red_only(img, threshold=45):
     return out
 
 
-def prepare_seal(img, mode="auto", threshold=236):
-    """按模式处理印章：auto 仅在原图不透明白底时去底；white 强制去白底；
-    red 仅保留红色；none 原样返回。"""
-    if mode in ("none", None):
-        return img
+def trim_seal(img, threshold=245):
+    """裁掉印章四周的透明/近白空白，让印章内容充满画布（避免分条偏移）。"""
     if img.mode != "RGBA":
         img = img.convert("RGBA")
-    if mode == "red":
-        return keep_red_only(img)
-    if has_transparency(img):
+    w, h = img.size
+    a = img.getchannel("A")
+    bbox = a.getbbox()
+    if bbox is None:  # 全透明，保持原样
         return img
-    return remove_white_background(img, threshold=threshold)
+    if bbox == (0, 0, w, h) and a.getextrema()[0] >= 250:
+        # 完全不透明（白底），按近白区域找内容边界
+        gray = img.convert("L")
+        mask = gray.point(lambda v: 255 if v < threshold else 0)
+        bbox = mask.getbbox()
+    if not bbox or bbox == (0, 0, w, h):
+        return img
+    return img.crop(bbox)
+
+
+def prepare_seal(img, mode="auto", threshold=236, trim=False):
+    """按模式处理印章：auto 仅在原图不透明白底时去底；white 强制去白底；
+    red 仅保留红色；none 原样返回。trim 为真时再裁掉四周空白。"""
+    if mode not in ("none", None):
+        if img.mode != "RGBA":
+            img = img.convert("RGBA")
+        if mode == "red":
+            img = keep_red_only(img)
+        elif not has_transparency(img):
+            img = remove_white_background(img, threshold=threshold)
+    if trim:
+        img = trim_seal(img)
+    return img
 
 
 def parse_pages(spec, total):
@@ -386,6 +406,9 @@ def main():
                     default="none",
                     help="印章背景处理：auto 自动去白底 / white 去白底 / "
                          "red 仅保留红色 / none 原样")
+    ap.add_argument("--trim", action=argparse.BooleanOptionalAction,
+                    default=True,
+                    help="自动裁掉印章四周空白（默认开启），--no-trim 关闭")
     ap.add_argument("--pages", default="",
                     help='只盖指定页，如 "1-3,5,8-"；默认全部页')
     ap.add_argument("--duplex", action="store_true",
@@ -410,7 +433,8 @@ def main():
     if not pdfs:
         sys.exit("没有找到可处理的 PDF。")
 
-    seal_img = prepare_seal(load_seal(args.seal), mode=args.remove_bg)
+    seal_img = prepare_seal(load_seal(args.seal), mode=args.remove_bg,
+                            trim=args.trim)
     if cfg.opacity < 1.0:
         a = seal_img.getchannel("A").point(lambda v: int(v * cfg.opacity))
         seal_img.putalpha(a)
