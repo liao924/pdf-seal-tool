@@ -50,12 +50,17 @@ function collectErrors(page, errors) {
   });
 }
 
-async function waitPreview(page) {
-  await page.waitForSelector('#previewWrap:not([hidden])', { timeout: 30000 });
-  await page.waitForFunction(() => {
-    const c = document.getElementById('previewCanvas');
-    return c && c.width > 50;
-  }, null, { timeout: 20000 });
+async function waitPreview(page, errors = []) {
+  try {
+    await page.waitForSelector('#previewWrap:not([hidden])', { timeout: 30000 });
+    await page.waitForFunction(() => {
+      const c = document.getElementById('previewCanvas');
+      return c && c.width > 50;
+    }, null, { timeout: 20000 });
+  } catch (e) {
+    const msg = await page.textContent('#previewMsg').catch(() => '');
+    throw new Error(`预览未加载，页面提示：${msg}；控制台：${errors.join('; ')}`);
+  }
 }
 
 async function tapPreview(page, fx, fy) {
@@ -96,6 +101,7 @@ async function runAndDownload(page, file) {
       channel: fs.existsSync(EDGE) ? undefined : 'msedge',
       headless: true,
     });
+    console.log('浏览器版本：' + browser.version());
 
     // ---------- 手机流程（含离线） ----------
     const mctx = await browser.newContext({
@@ -111,7 +117,7 @@ async function runAndDownload(page, file) {
     await mp.waitForFunction(() => !!navigator.serviceWorker.controller);
 
     await mp.setInputFiles('#pdfInput', srcPdf);
-    await waitPreview(mp);
+    await waitPreview(mp, mErrors);
     assert((await mp.textContent('#pageInfo')).includes('第 1 / 5 页'), '页码显示');
 
     await mp.setInputFiles('#sealInput', path.join(root, 'tests/fixtures/seal.png'));
@@ -174,7 +180,7 @@ async function runAndDownload(page, file) {
     await mp.reload();
     await mp.waitForSelector('#runBtn');
     await mp.setInputFiles('#pdfInput', srcPdf);
-    await waitPreview(mp);
+    await waitPreview(mp, mErrors);
     await mp.click('#toolType');
     await mp.fill('#signName', '李四');
     await mp.selectOption('#signFont', 'longcang');
@@ -198,7 +204,7 @@ async function runAndDownload(page, file) {
     collectErrors(dp, dErrors);
     await dp.goto(BASE);
     await dp.setInputFiles('#pdfInput', srcPdf);
-    await waitPreview(dp);
+    await waitPreview(dp, dErrors);
     const m = await dp.evaluate(() => {
       const wrap = document.getElementById('previewWrap').getBoundingClientRect();
       const card = document.getElementById('previewCard').getBoundingClientRect();
