@@ -571,8 +571,11 @@ class TestPlacements(unittest.TestCase):
         self.assertEqual(alpha.getextrema()[1], 255)
         with self.assertRaises(ValueError):
             sp.make_text_signature("  ")
-        custom = sp.make_text_signature("李四", font_path=r"C:\Windows\Fonts\simkai.ttf")
-        self.assertGreater(custom.width, 10)
+        font = next((p for p in sp._SIGN_FONT_CANDIDATES
+                     if Path(p).is_file()), None)
+        if font:
+            custom = sp.make_text_signature("李四", font_path=font)
+            self.assertGreater(custom.width, 10)
 
     def test_cli_stamp_and_sign(self):
         import contextlib
