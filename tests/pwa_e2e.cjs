@@ -80,6 +80,24 @@ async function waitFontLoaded(page, face) {
   await page.waitForTimeout(100);
 }
 
+async function seamInfo(page, expectTitle) {
+  await page.waitForFunction((t) => {
+    const el = document.querySelector('.seam-item');
+    const img = el && el.querySelector('img');
+    return el && el.title === t && img && img.naturalWidth > 0;
+  }, expectTitle, { timeout: 10000 });
+  return page.evaluate(() => {
+    const el = document.querySelector('.seam-item');
+    const wrap = document.getElementById('previewWrap').getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    return {
+      src: el.querySelector('img').src,
+      right: (r.right - wrap.left) / wrap.width,
+      width: r.width / wrap.width,
+    };
+  });
+}
+
 async function runAndDownload(page, file) {
   await page.click('#runBtn');
   const link = page.locator('#results a').first();
@@ -125,8 +143,13 @@ async function runAndDownload(page, file) {
     await mp.setInputFiles('#pdfInput', srcPdf);
     await waitPreview(mp, mErrors);
     assert((await mp.textContent('#pageInfo')).includes('第 1 / 5 页'), '页码显示');
+    assert(await mp.locator('.seam-item').count() === 0, '未选印章时不应显示骑缝条');
 
     await mp.setInputFiles('#sealInput', path.join(root, 'tests/fixtures/seal.png'));
+    // 预览当前页贴出骑缝章对应的一条（默认右侧、5 页的第 1 条）
+    const seam1 = await seamInfo(mp, '骑缝章第 1/5 条');
+    assert(seam1.right > 0.99 && seam1.right < 1.001 && seam1.width > 0.005 && seam1.width < 0.1,
+      `骑缝条第 1 条位置异常：${JSON.stringify({ right: seam1.right, width: seam1.width })}`);
     await mp.click('#toolSeal');
     await mp.waitForSelector('#toolSeal.active');
     await tapPreview(mp, 0.30, 0.40);
@@ -168,9 +191,11 @@ async function runAndDownload(page, file) {
     await tapPreview(mp, 0.70, 0.72);
     assert((await mp.textContent('#placeList')).includes('3 项'), '放置字体签名');
 
-    // 第 2 页放整枚印章
+    // 第 2 页放整枚印章；翻页后骑缝条换成第 2 条
     await mp.click('#nextPage');
     await mp.waitForFunction(() => document.getElementById('pageInfo').textContent.includes('第 2 /'));
+    const seam2 = await seamInfo(mp, '骑缝章第 2/5 条');
+    assert(seam2.src !== seam1.src, '翻页后骑缝条未切换');
     await mp.click('#toolSeal');
     await mp.waitForSelector('#toolSeal.active');
     await tapPreview(mp, 0.50, 0.50);

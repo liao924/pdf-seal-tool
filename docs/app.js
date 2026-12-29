@@ -1,4 +1,6 @@
-import { stampPdf, outputName, MM } from './seal-core.js';
+import {
+  stampPdf, outputName, MM, parsePages, pageGroups, planPlacement, stripEdges,
+} from './seal-core.js';
 import {
   loadImage, prepareSeal, createStripProvider, trimSeal, makeTextSignature,
   SIGN_FONTS, loadSignFont,
@@ -388,6 +390,59 @@ function renderOverlay() {
   }
   updateProps();
   updatePlaceList();
+  renderSeamOverlay();
+}
+
+// 当前页的骑缝章条（只读展示，与导出时贴的位置一致）
+let seamToken = 0;
+let previewSealCache = null;
+
+async function renderSeamOverlay() {
+  const token = ++seamToken;
+  if (!sealFile || !preview.pdfDoc || !preview.Vw || !preview.Vh) return;
+  const cfg = readCfg();
+  try {
+    const key = `${sealFile.name}|${sealFile.size}|${sealFile.lastModified}|${$('bgMode').value}|${$('trim').checked}|${cfg.opacity}`;
+    let canvas = previewSealCache && previewSealCache.key === key ? previewSealCache.canvas : null;
+    if (!canvas) {
+      canvas = await processedSealCanvas();
+      if (!canvas) return;
+      previewSealCache = { key, canvas };
+    }
+    if (token !== seamToken) return;
+    const pno = preview.pageNum - 1;
+    const pages = parsePages(cfg.pages, preview.pageCount);
+    if (!pages.includes(pno)) return;
+    const group = pageGroups(preview.pageCount, cfg.group, pages).find((g) => g.includes(pno));
+    if (!group) return;
+    const n = group.length;
+    let idx = group.indexOf(pno);
+    if (cfg.reverse) idx = n - 1 - idx;
+    const edges = stripEdges(canvas.width, n);
+    let a = edges[idx], b = edges[idx + 1];
+    if (b <= a) { a = Math.min(a, canvas.width - 1); b = Math.min(a + 1, canvas.width); }
+    const c = document.createElement('canvas');
+    c.width = b - a;
+    c.height = canvas.height;
+    c.getContext('2d').drawImage(canvas, a, 0, b - a, canvas.height, 0, 0, b - a, canvas.height);
+    // 预览画布是视觉坐标（已按页面旋转渲染），这里只用到视觉宽高
+    const rect = planPlacement(cfg, { width: preview.Vw, height: preview.Vh, rotation: 0 },
+      pno, n, canvas.width, canvas.height);
+    const el = document.createElement('div');
+    el.className = 'seam-item';
+    el.title = `骑缝章第 ${idx + 1}/${n} 条`;
+    const img = document.createElement('img');
+    img.src = c.toDataURL('image/png');
+    img.alt = '骑缝章';
+    el.append(img);
+    el.style.left = `${(rect.vx / preview.Vw) * 100}%`;
+    el.style.top = `${(rect.vy / preview.Vh) * 100}%`;
+    el.style.width = `${(rect.vw / preview.Vw) * 100}%`;
+    el.style.height = `${(rect.vh / preview.Vh) * 100}%`;
+    $('overlay').prepend(el);
+  } catch {
+    // 印章图片无法预览时不影响放置与导出
+  }
 }
 
 function addPlacement(kind, data, x, y, width) {
@@ -632,10 +687,16 @@ $('sealInput').addEventListener('change', (e) => {
     activeTool = null;
     updateToolUi();
   }
+  if (preview.pdfDoc) renderOverlay();
 });
 
-document.querySelector('main').addEventListener('input', saveSettings);
-document.querySelector('main').addEventListener('change', saveSettings);
+const SEAM_FIELDS = ['side', 'size', 'margin', 'pos', 'group', 'opacity', 'pages', 'duplex', 'reverse', 'bgMode', 'trim'];
+function onSettingsChange(e) {
+  saveSettings();
+  if (preview.pdfDoc && SEAM_FIELDS.includes(e.target.id)) renderOverlay();
+}
+document.querySelector('main').addEventListener('input', onSettingsChange);
+document.querySelector('main').addEventListener('change', onSettingsChange);
 $('runBtn').addEventListener('click', run);
 
 loadSettings();
