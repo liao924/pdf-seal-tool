@@ -186,6 +186,128 @@ class TestParsePages(unittest.TestCase):
         self.assertEqual(sp.page_groups(10, 0, []), [])
 
 
+class TestMakeRoundSeal(unittest.TestCase):
+    def test_generates_transparent_round_seal(self):
+        img = sp.make_round_seal("示例科技有限公司", "合同专用章", size=300)
+        self.assertEqual(img.size, (300, 300))
+        self.assertEqual(img.mode, "RGBA")
+        alpha = img.getchannel("A")
+        self.assertEqual(alpha.getpixel((2, 2)), 0)          # 四角透明
+        self.assertGreater(alpha.getextrema()[1], 200)       # 有实色笔画
+        # 红色通道明显高于绿色/蓝色
+        r, g, b, _ = img.getpixel((150, 150))
+        self.assertGreater(r, g + 60)
+        self.assertGreater(r, b + 60)
+
+    def test_custom_color_and_empty_subtitle(self):
+        img = sp.make_round_seal("示例公司", "", size=160,
+                                 color=(28, 64, 160))
+        r, g, b, _ = img.getpixel((80, 80))
+        self.assertGreater(b, r + 60)
+        self.assertEqual(img.size, (160, 160))
+
+    def test_invalid_args(self):
+        with self.assertRaises(ValueError):
+            sp.make_round_seal("")
+        with self.assertRaises(ValueError):
+            sp.make_round_seal("示例公司", size=60)
+
+    def test_seal_can_be_processed_and_trimmed(self):
+        img = sp.make_round_seal("示例科技有限公司", "合同专用章", size=500)
+        sealed = sp.prepare_seal(img, mode="auto", trim=True)
+        self.assertEqual(sealed.mode, "RGBA")
+        # 裁边后应比原图小（四周透明被裁掉）
+        self.assertLess(max(sealed.size), 500)
+
+    def test_cli_make_seal(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "sub" / "myseal.png"
+            argv = sys.argv
+            sys.argv = ["seal_pdf.py", "--make-seal", "示例科技有限公司",
+                        "--make-seal-sub", "财务专用章", "--make-seal-size",
+                        "300", "--make-seal-color", "blue",
+                        "--make-seal-out", str(out)]
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    sp.main()
+            finally:
+                sys.argv = argv
+            self.assertTrue(out.is_file())
+            img = Image.open(out)
+            self.assertEqual(img.size, (300, 300))
+            self.assertEqual(img.mode, "RGBA")
+            r, g, b, _ = img.convert("RGBA").getpixel((150, 150))
+            self.assertGreater(b, r + 60)
+
+    def test_cli_requires_seal_or_make_seal(self):
+        import contextlib
+        import io
+        argv = sys.argv
+        sys.argv = ["seal_pdf.py"]
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    sp.main()
+        finally:
+            sys.argv = argv
+
+
+class TestEncryptedPdf(unittest.TestCase):
+    def _setup(self, d):
+        src = d / "seal.png"
+        make_seal().save(src)
+        pdf = d / "locked.pdf"
+        doc = pymupdf.open()
+        for _ in range(2):
+            doc.new_page(width=595, height=842)
+        doc.save(pdf, encryption=pymupdf.PDF_ENCRYPT_AES_256,
+                 owner_pw="owner-pw", user_pw="secret")
+        doc.close()
+        return pdf, sp.load_seal(src)
+
+    def test_needs_password(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            pdf, _ = self._setup(d)
+            self.assertTrue(sp.pdf_needs_password(pdf))
+            plain = d / "plain.pdf"
+            make_pdf(plain, 1)
+            self.assertFalse(sp.pdf_needs_password(plain))
+
+    def test_stamp_with_password(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            pdf, seal = self._setup(d)
+            out = sp.stamp_pdf(pdf, seal, sp.SealSettings(), d / "out",
+                               password="secret")
+            doc = pymupdf.open(out)
+            try:
+                self.assertFalse(doc.needs_pass)
+                self.assertEqual(doc.page_count, 2)
+                counts = [len(doc[i].get_images()) for i in range(2)]
+            finally:
+                doc.close()
+            self.assertEqual(counts, [1, 1])
+
+    def test_stamp_without_password_raises(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            pdf, seal = self._setup(d)
+            with self.assertRaises(RuntimeError):
+                sp.stamp_pdf(pdf, seal, sp.SealSettings(), d / "out")
+
+    def test_stamp_wrong_password_raises(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            pdf, seal = self._setup(d)
+            with self.assertRaises(RuntimeError):
+                sp.stamp_pdf(pdf, seal, sp.SealSettings(), d / "out",
+                             password="wrong")
+
+
 class TestV13Features(unittest.TestCase):
     def _setup(self, d, pages=4):
         src = d / "seal.png"

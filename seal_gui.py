@@ -28,7 +28,7 @@ import update_check
 from seal_pdf import SealSettings
 
 APP_NAME = "PDF 骑缝章"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 BG = "#eef1f5"
 CARD = "#ffffff"
 TEXT = "#202533"
@@ -56,11 +56,185 @@ def human_size(n):
         n /= 1024
 
 
+class PasswordCancelled(Exception):
+    """用户取消了输入 PDF 打开密码。"""
+
+
+class PasswordRequired(RuntimeError):
+    """PDF 已加密但尚未解锁。"""
+
+
+class SealMakerDialog(tk.Toplevel):
+    """印章制作小工具：输入单位名称，生成圆形电子印章 PNG。"""
+
+    COLORS = {"红色": (186, 32, 27), "蓝色": (28, 64, 160)}
+
+    def __init__(self, parent, on_use=None):
+        super().__init__(parent)
+        self.parent = parent
+        self.on_use = on_use
+        self.title("印章制作小工具")
+        self.configure(bg=CARD)
+        self.resizable(False, False)
+        self.transient(parent)
+        self._img = None
+        self._photo = None
+        self._job = None
+        self._build()
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self._schedule()
+
+    def _build(self):
+        pad = 16
+        tk.Label(self, text="印章制作小工具", bg=CARD, fg=TEXT,
+                 font=FONT_B).grid(row=0, column=0, columnspan=2, sticky="w",
+                                   padx=pad, pady=(pad, 2))
+        tk.Label(self, text="仅用于生成示意图；正式使用请以真实备案印章为准。",
+                 bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8)).grid(
+            row=1, column=0, columnspan=2, sticky="w", padx=pad, pady=(0, 8))
+
+        form = tk.Frame(self, bg=CARD)
+        form.grid(row=2, column=0, sticky="nw", padx=(pad, 8))
+        tk.Label(form, text="单位名称", bg=CARD, fg=TEXT, font=FONT).grid(
+            row=0, column=0, sticky="w", pady=4)
+        self.v_name = tk.StringVar(value="示例科技有限公司")
+        name_entry = ttk.Entry(form, textvariable=self.v_name, width=24)
+        name_entry.grid(row=0, column=1, sticky="w", padx=(8, 0), pady=4)
+        tk.Label(form, text="下方文字", bg=CARD, fg=TEXT, font=FONT).grid(
+            row=1, column=0, sticky="w", pady=4)
+        self.v_sub = tk.StringVar(value="合同专用章")
+        ttk.Entry(form, textvariable=self.v_sub, width=24).grid(
+            row=1, column=1, sticky="w", padx=(8, 0), pady=4)
+        tk.Label(form, text="印章颜色", bg=CARD, fg=TEXT, font=FONT).grid(
+            row=2, column=0, sticky="w", pady=4)
+        self.v_color = tk.StringVar(value="红色")
+        ttk.Combobox(form, textvariable=self.v_color, state="readonly",
+                     values=list(self.COLORS), width=22).grid(
+            row=2, column=1, sticky="w", padx=(8, 0), pady=4)
+        tk.Label(form, text="导出尺寸", bg=CARD, fg=TEXT, font=FONT).grid(
+            row=3, column=0, sticky="w", pady=4)
+        self.v_size = tk.StringVar(value="600")
+        ttk.Combobox(form, textvariable=self.v_size, state="readonly",
+                     values=["400", "600", "800", "1000"], width=22).grid(
+            row=3, column=1, sticky="w", padx=(8, 0), pady=4)
+        for var in (self.v_name, self.v_sub, self.v_color, self.v_size):
+            var.trace_add("write", lambda *_: self._schedule())
+
+        pbox = tk.Frame(self, bg="#f6f7fa", width=208, height=208,
+                        highlightbackground=LINE, highlightthickness=1)
+        pbox.grid(row=2, column=1, sticky="n", padx=(4, pad))
+        pbox.grid_propagate(False)
+        self.preview = tk.Label(pbox, bg="#f6f7fa", text="输入名称后预览",
+                                fg=MUTED, font=FONT, bd=0)
+        self.preview.place(relx=0.5, rely=0.5, anchor="center")
+        self.msg = tk.Label(self, text="", bg=CARD, fg=MUTED,
+                            font=("Microsoft YaHei UI", 8), wraplength=420,
+                            justify="left")
+        self.msg.grid(row=3, column=0, columnspan=2, sticky="w", padx=pad,
+                      pady=(8, 0))
+        btns = tk.Frame(self, bg=CARD)
+        btns.grid(row=4, column=0, columnspan=2, sticky="e", padx=pad,
+                  pady=(8, pad))
+        ttk.Button(btns, text="保存为 PNG…", style="Tool.TButton",
+                   command=self.save_png).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="应用到当前窗口", style="Tool.TButton",
+                   command=self.use_now).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="关闭", style="Tool.TButton",
+                   command=self.destroy).pack(side="left")
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+    def _schedule(self):
+        if self._job is not None:
+            try:
+                self.after_cancel(self._job)
+            except Exception:
+                pass
+        self._job = self.after(180, self.generate)
+
+    def generate(self):
+        self._job = None
+        name = self.v_name.get().strip()
+        if not name:
+            self._img = None
+            self.preview.config(image="", text="请输入单位名称")
+            self.preview.image = None
+            return None
+        try:
+            size = int(self.v_size.get())
+            color = self.COLORS.get(self.v_color.get(), self.COLORS["红色"])
+            img = seal_pdf.make_round_seal(name, self.v_sub.get().strip(),
+                                           size=size, color=color)
+        except Exception as e:
+            self._img = None
+            self.preview.config(image="", text="生成失败")
+            self.preview.image = None
+            self.msg.config(text=f"生成失败：{e}")
+            return None
+        self._img = img
+        thumb = img.copy()
+        thumb.thumbnail((196, 196), Image.LANCZOS)
+        self._photo = ImageTk.PhotoImage(thumb)
+        self.preview.config(image=self._photo, text="")
+        self.preview.image = self._photo
+        self.msg.config(text=f"已生成 {size}×{size} 像素透明 PNG")
+        return img
+
+    def _ensure_image(self):
+        if self._img is None:
+            return self.generate()
+        return self._img
+
+    def save_png(self):
+        img = self._ensure_image()
+        if img is None:
+            messagebox.showinfo("印章制作", "请先填写单位名称。", parent=self)
+            return None
+        default = seal_pdf.sanitize_filename("印章_" + self.v_name.get().strip())
+        path = filedialog.asksaveasfilename(
+            parent=self, title="保存印章图片", defaultextension=".png",
+            initialfile=default + ".png", filetypes=[("PNG 图片", "*.png")])
+        if not path:
+            return None
+        try:
+            img.save(path)
+        except Exception as e:
+            messagebox.showerror("保存失败", str(e), parent=self)
+            return None
+        self.msg.config(text=f"已保存：{path}")
+        if self.on_use:
+            self.on_use(path)
+        return path
+
+    def use_now(self):
+        img = self._ensure_image()
+        if img is None:
+            messagebox.showinfo("印章制作", "请先填写单位名称。", parent=self)
+            return None
+        seals_dir = CONFIG_DIR / "seals"
+        try:
+            seals_dir.mkdir(parents=True, exist_ok=True)
+            name = seal_pdf.sanitize_filename(
+                "印章_" + self.v_name.get().strip())
+            path = seals_dir / (name + ".png")
+            img.save(path)
+        except Exception as e:
+            messagebox.showerror("保存失败", str(e), parent=self)
+            return None
+        if self.on_use:
+            self.on_use(str(path))
+        self.msg.config(text=f"已应用印章：{path}")
+        return str(path)
+
+
 class App:
     def __init__(self, root):
         self.root = root
         self.pdfs = []
         self.page_counts = {}
+        self.pdf_passwords = {}    # 文件 key -> 打开密码（不写入配置）
+        self._drag_idx = None
+        self._drag_start_y = 0
+        self._drag_moved = False
         self.seal_path = None
         self.seal_img = None
         self.seal_assign = {}      # pdf Path -> 印章路径
@@ -76,7 +250,12 @@ class App:
         self.update_q = queue.Queue()
         self._update_checking = False
         self._update_prompted = set()
-        self._no_update_check = "--self-test" in sys.argv
+        self._self_test = "--self-test" in sys.argv
+        self._no_update_check = self._self_test
+        self._guide_seen = False
+        self._guide_win = None
+        self._maker_win = None
+        self.v_topmost = tk.BooleanVar(value=False)
         self._photo = None
         self._preview_job = None
         self._thumb_photo = None
@@ -89,6 +268,7 @@ class App:
         self._load_config()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(300, self.render_preview)
+        self.root.after(600, self._maybe_show_guide)
         self.root.after(1500, self._auto_check_update)
 
     # ---------------- 样式 ----------------
@@ -120,6 +300,8 @@ class App:
                     bordercolor="#6b7280", relief="flat")
         s.map("Stop.TButton", background=[("active", "#565d69")])
         s.configure("TCheckbutton", background=CARD, foreground=TEXT)
+        s.configure("Head.TCheckbutton", background=BG, foreground=TEXT)
+        s.map("Head.TCheckbutton", background=[("active", BG)])
         s.configure("TCombobox", padding=3)
         s.configure("TSpinbox", padding=3)
         s.configure("TScale", background=CARD)
@@ -151,6 +333,15 @@ class App:
         ttk.Button(head, text="检查更新", style="Tool.TButton",
                    command=lambda: self._check_update(manual=True)).pack(
             side="right")
+        ttk.Button(head, text="使用引导", style="Tool.TButton",
+                   command=self.show_guide).pack(side="right", padx=(0, 6))
+        ttk.Button(head, text="印章制作", style="Tool.TButton",
+                   command=self.open_seal_maker).pack(side="right",
+                                                       padx=(0, 6))
+        ttk.Checkbutton(head, text="窗口置顶", variable=self.v_topmost,
+                        style="Head.TCheckbutton",
+                        command=self.apply_topmost).pack(side="right",
+                                                         padx=(0, 10))
 
         body = tk.Frame(root, bg=BG)
         body.pack(fill="both", expand=True, padx=20, pady=(4, 8))
@@ -270,6 +461,9 @@ class App:
         self.listbox.pack(side="left", fill="both", expand=True)
         self.listbox.bind("<<ListboxSelect>>", self.on_select)
         self.listbox.bind("<Double-Button-1>", lambda e: self.render_preview())
+        self.listbox.bind("<ButtonPress-1>", self._on_drag_start)
+        self.listbox.bind("<B1-Motion>", self._on_drag_motion)
+        self.listbox.bind("<ButtonRelease-1>", self._on_drag_end)
 
         btns = tk.Frame(parent, bg=CARD)
         btns.pack(fill="x", padx=pad, pady=(8, 0))
@@ -285,8 +479,12 @@ class App:
                    command=self.assign_seal).pack(side="left")
         ttk.Button(btns2, text="恢复默认章", style="Tool.TButton",
                    command=self.clear_assign).pack(side="left", padx=(6, 0))
-        tk.Label(parent, text="也可以把 PDF、文件夹或印章图片直接拖进窗口",
-                 bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(
+        ttk.Button(btns2, text="输入密码…", style="Tool.TButton",
+                   command=self.ask_password_selected).pack(side="left",
+                                                             padx=(6, 0))
+        tk.Label(parent, text="拖入 PDF/文件夹/印章图片即可添加；拖动列表可调整顺序",
+                 bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8),
+                 wraplength=330, justify="left").pack(
             anchor="w", padx=pad, pady=(6, 0))
 
         ttk.Separator(parent, orient="horizontal").pack(fill="x", padx=pad,
@@ -500,6 +698,9 @@ class App:
         if cfg.get("outdir"):
             self.out_entry.state(["!disabled"])
             self.browse_btn.state(["!disabled"])
+        self._guide_seen = bool(cfg.get("guide_seen", False))
+        self.v_topmost.set(bool(cfg.get("topmost", False)))
+        self.apply_topmost()
 
     def _save_config(self):
         outdir = self.v_outdir.get().strip() if self.v_custom_out.get() else ""
@@ -514,7 +715,9 @@ class App:
                    trim=self.v_trim.get(),
                    template=self.v_template.get(),
                    presets=self.presets,
-                   outdir=outdir)
+                   outdir=outdir,
+                   topmost=bool(self.v_topmost.get()),
+                   guide_seen=bool(self._guide_seen))
         try:
             CONFIG_DIR.mkdir(parents=True, exist_ok=True)
             CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2),
@@ -640,19 +843,111 @@ class App:
         self._add_paths(sorted(p for p in Path(d).iterdir()
                                if p.suffix.lower() == ".pdf"))
 
+    # ---------------- 密码与打开 ----------------
+    @staticmethod
+    def _key(p):
+        return str(Path(p).resolve()).lower()
+
+    def _check_pdf_password(self, p, pw):
+        doc = pymupdf.open(p)
+        try:
+            return (not doc.needs_pass) or bool(doc.authenticate(pw))
+        finally:
+            doc.close()
+
+    def _ask_password(self, p):
+        retry = False
+        while True:
+            msg = (f"密码不正确，请重新输入「{p.name}」的打开密码："
+                   if retry else f"「{p.name}」已加密，请输入打开密码：")
+            pw = simpledialog.askstring("需要密码", msg, show="*",
+                                        parent=self.root)
+            if pw is None:
+                return None
+            if self._check_pdf_password(p, pw):
+                return pw
+            retry = True
+
+    def _open_pdf(self, p, ask=False):
+        """打开 PDF；加密时用已记住的密码解锁，ask 为真则弹窗询问。"""
+        key = self._key(p)
+        doc = pymupdf.open(p)
+        if not doc.needs_pass:
+            return doc, self.pdf_passwords.get(key)
+        pw = self.pdf_passwords.get(key)
+        if pw is not None and doc.authenticate(pw):
+            return doc, pw
+        doc.close()
+        if not ask:
+            raise PasswordRequired("该 PDF 已加密，需要输入密码")
+        pw = self._ask_password(p)
+        if pw is None:
+            raise PasswordCancelled()
+        doc = pymupdf.open(p)
+        if doc.needs_pass and not doc.authenticate(pw):
+            doc.close()
+            raise PasswordRequired("PDF 密码不正确")
+        self.pdf_passwords[key] = pw
+        return doc, pw
+
+    def ask_password_selected(self):
+        if not self.pdfs:
+            return
+        sel = list(self.listbox.curselection())
+        if not sel:
+            messagebox.showinfo("提示", "请先在列表中选择加密的 PDF 文件。")
+            return
+        targets = []
+        for i in sel:
+            p = self.pdfs[i]
+            try:
+                if seal_pdf.pdf_needs_password(p):
+                    targets.append(p)
+            except Exception:
+                continue
+        if not targets:
+            messagebox.showinfo("提示", "所选 PDF 没有加密，无需输入密码。")
+            return
+        changed = 0
+        for p in targets:
+            pw = self._ask_password(p)
+            if pw is None:
+                continue
+            self.pdf_passwords[self._key(p)] = pw
+            try:
+                doc = pymupdf.open(p)
+                try:
+                    if doc.needs_pass and doc.authenticate(pw):
+                        self.page_counts[p] = doc.page_count
+                finally:
+                    doc.close()
+            except Exception:
+                pass
+            changed += 1
+        if changed:
+            self._refresh_list_labels()
+            self.status.config(text=f"已解锁 {changed} 个加密 PDF")
+            self.schedule_preview()
+
     def _add_paths(self, paths):
-        existing = {str(p.resolve()).lower() for p in self.pdfs}
+        existing = {self._key(p) for p in self.pdfs}
         added = 0
         for p in paths:
-            key = str(p.resolve()).lower()
+            key = self._key(p)
             if key in existing:
                 continue
             try:
-                doc = pymupdf.open(p)
-                n = doc.page_count
-                doc.close()
+                doc, pw = self._open_pdf(p, ask=True)
+            except PasswordCancelled:
+                continue
             except Exception:
                 continue
+            try:
+                n = doc.page_count
+            finally:
+                doc.close()
+            if pw is not None:
+                self.pdf_passwords[key] = pw
             existing.add(key)
             self.pdfs.append(p)
             self.page_counts[p] = n
@@ -672,11 +967,14 @@ class App:
         sel = list(self.listbox.curselection())
         for i in reversed(sel):
             p = self.pdfs.pop(i)
+            key = self._key(p)
             self.page_counts.pop(p, None)
-            self.seal_assign.pop(str(p.resolve()).lower(), None)
+            self.seal_assign.pop(key, None)
+            self.pdf_passwords.pop(key, None)
             self.listbox.delete(i)
         if self.pdfs:
             self.sel_idx = min(self.sel_idx, len(self.pdfs) - 1)
+            self.listbox.selection_clear(0, "end")
             self.listbox.selection_set(self.sel_idx)
             self.page_idx = 0
         self._update_count()
@@ -686,14 +984,77 @@ class App:
         self.pdfs.clear()
         self.page_counts.clear()
         self.seal_assign.clear()
+        self.pdf_passwords.clear()
         self.listbox.delete(0, "end")
         self._update_count()
         self.schedule_preview()
 
     def _list_label(self, p):
         n = self.page_counts.get(p, 0)
-        mark = "  ✱ 单独印章" if str(p.resolve()).lower() in self.seal_assign else ""
-        return f"  {p.name}    ·  {n} 页{mark}"
+        key = self._key(p)
+        lock = "  ·  加密" if key in self.pdf_passwords else ""
+        mark = "  ✱ 单独印章" if key in self.seal_assign else ""
+        return f"  {p.name}    ·  {n} 页{lock}{mark}"
+
+    # ---------------- 拖动排序 ----------------
+    def _on_drag_start(self, event):
+        if not self.pdfs:
+            self._drag_idx = None
+            return
+        self._drag_idx = self.listbox.nearest(event.y)
+        self._drag_start_y = event.y
+        self._drag_moved = False
+
+    def _on_drag_motion(self, event):
+        if self._drag_idx is None or len(self.pdfs) < 2:
+            return
+        if abs(event.y - self._drag_start_y) < 6 and not self._drag_moved:
+            return
+        h = self.listbox.winfo_height()
+        if event.y < 12:
+            self.listbox.yview_scroll(-1, "units")
+        elif event.y > h - 12:
+            self.listbox.yview_scroll(1, "units")
+        if event.y < 0 or event.y > h:
+            return "break"
+        target = self.listbox.nearest(event.y)
+        if target != self._drag_idx:
+            self._move_pdf(self._drag_idx, target)
+            self._drag_idx = target
+            self._drag_moved = True
+            self.status.config(
+                text=f"调整顺序：{self.pdfs[target].name} 第 {target + 1} 位")
+        return "break"
+
+    def _on_drag_end(self, event):
+        if self._drag_idx is None:
+            return
+        moved = self._drag_moved
+        idx = self._drag_idx
+        self._drag_idx = None
+        self._drag_moved = False
+        if moved and self.pdfs:
+            self.sel_idx = max(0, min(idx, len(self.pdfs) - 1))
+            self.listbox.selection_clear(0, "end")
+            self.listbox.selection_set(self.sel_idx)
+            self.listbox.activate(self.sel_idx)
+            self.page_idx = 0
+            self.schedule_preview()
+            return "break"
+
+    def _move_pdf(self, src, dst):
+        if src == dst or not (0 <= src < len(self.pdfs)) \
+                or not (0 <= dst < len(self.pdfs)):
+            return
+        self.pdfs.insert(dst, self.pdfs.pop(src))
+        label = self.listbox.get(src)
+        self.listbox.delete(src)
+        self.listbox.insert(dst, label)
+        self.listbox.selection_clear(0, "end")
+        self.listbox.selection_set(dst)
+        self.listbox.activate(dst)
+        self.listbox.see(dst)
+        self.sel_idx = dst
 
     def _refresh_list_labels(self):
         for i, p in enumerate(self.pdfs):
@@ -933,14 +1294,14 @@ class App:
         self.hint.place_forget()
         pdf = self.pdfs[min(self.sel_idx, len(self.pdfs) - 1)]
         try:
-            doc = pymupdf.open(pdf)
+            doc, _pw = self._open_pdf(pdf, ask=False)
+        except PasswordRequired:
+            self._preview_error("该 PDF 已加密，请点击「输入密码…」解锁")
+            return
         except Exception as e:
             self._preview_error(str(e))
             return
         try:
-            if doc.needs_pass:
-                self._preview_error("该 PDF 有打开密码")
-                return
             n = doc.page_count
             self.page_idx = max(0, min(self.page_idx, n - 1))
             self.page_lab.config(text=f"第 {self.page_idx + 1} / {n} 页")
@@ -999,11 +1360,14 @@ class App:
         outdir = Path(self.v_outdir.get().strip()) \
             if self.v_custom_out.get() else None
         pdfs = list(self.pdfs)
-        threading.Thread(target=self._worker, args=(cfg, pdfs, outdir),
+        passwords = dict(self.pdf_passwords)
+        threading.Thread(target=self._worker,
+                         args=(cfg, pdfs, outdir, passwords),
                          daemon=True).start()
         self.root.after(80, self._poll)
 
-    def _worker(self, cfg, pdfs, outdir):
+    def _worker(self, cfg, pdfs, outdir, passwords=None):
+        passwords = passwords or {}
         ok = fail = skipped = 0
         total = len(pdfs)
         try:
@@ -1020,11 +1384,16 @@ class App:
                     seal = self.seal_for(pdf)
                     if seal is None:
                         raise RuntimeError("未选择印章")
+                    key = str(Path(pdf).resolve()).lower()
+                    password = passwords.get(key)
+                    if password is None and seal_pdf.pdf_needs_password(pdf):
+                        raise RuntimeError("PDF 有打开密码，请先点击「输入密码…」")
                     out = seal_pdf.stamp_pdf(
                         pdf, seal, cfg, outdir or pdf.parent,
                         cache=None, progress=prog,
                         should_stop=lambda: self.stop_flag,
-                        index=i + 1, seal_name=self._seal_name_for(pdf))
+                        index=i + 1, seal_name=self._seal_name_for(pdf),
+                        password=password)
                     if out:
                         ok += 1
                         self.outputs.append(out)
@@ -1121,6 +1490,124 @@ class App:
                 except Exception as e:
                     messagebox.showerror("保存失败", str(e))
 
+    # ---------------- 窗口置顶 / 引导 / 印章制作 ----------------
+    def apply_topmost(self):
+        try:
+            self.root.attributes("-topmost", bool(self.v_topmost.get()))
+        except Exception:
+            pass
+
+    GUIDE_STEPS = (
+        ("① 选择印章",
+         "点「选择印章图片…」选一张透明 PNG（白底或照片章会自动抠图）；"
+         "没有现成图片可点右上角「印章制作」生成圆形电子章。"),
+        ("② 添加文件",
+         "点「添加文件」或「添加目录」，也可以把 PDF、文件夹、印章图片直接拖进窗口；"
+         "带打开密码的 PDF 会弹窗询问密码，只在本次运行中记住。"),
+        ("③ 调整效果",
+         "在左侧设置页码、双面打印、位置、直径、距边、垂直位置等，右侧实时预览；"
+         "列表里可按住拖动调整顺序，也可为单个文件指定印章。"),
+        ("④ 开始盖章",
+         "点右下角「开始盖章」，默认输出到每个 PDF 所在文件夹；"
+         "勾选「输出到指定目录」可统一保存，失败的文件可在完成后导出清单。"),
+        ("⑤ 窗口置顶",
+         "批量执行时如果想边看别的窗口边盯着进度，可勾选右上角「窗口置顶」。"),
+    )
+
+    def _maybe_show_guide(self):
+        if self._self_test or self._guide_seen:
+            return
+        self.show_guide(first_run=True)
+
+    def show_guide(self, first_run=False):
+        if self._guide_win is not None and self._guide_win.winfo_exists():
+            self._guide_win.lift()
+            self._guide_win.focus_force()
+            return self._guide_win
+        win = tk.Toplevel(self.root)
+        self._guide_win = win
+        win.title("使用引导" if not first_run else "欢迎使用 PDF 电子骑缝章")
+        win.configure(bg=CARD)
+        win.resizable(False, False)
+        win.transient(self.root)
+        pad = 20
+        tk.Label(win, text="欢迎使用 PDF 电子骑缝章" if first_run
+                 else "使用引导", bg=CARD, fg=TEXT, font=FONT_H).pack(
+            anchor="w", padx=pad, pady=(pad, 4))
+        tk.Label(win, text="把印章沿页边均分到每一页，翻页时拼成一枚完整的骑缝章。",
+                 bg=CARD, fg=MUTED, font=FONT).pack(anchor="w", padx=pad,
+                                                    pady=(0, 10))
+        box = tk.Frame(win, bg="#f6f7fa", highlightbackground=LINE,
+                       highlightthickness=1)
+        box.pack(fill="x", padx=pad)
+        for i, (title, desc) in enumerate(self.GUIDE_STEPS):
+            item = tk.Frame(box, bg="#f6f7fa")
+            item.pack(fill="x", padx=12, pady=(10 if i == 0 else 4,
+                                               4 if i == len(self.GUIDE_STEPS) - 1
+                                               else 0))
+            tk.Label(item, text=title, bg="#f6f7fa", fg=TEXT, font=FONT_B,
+                     anchor="w").pack(anchor="w")
+            tk.Label(item, text=desc, bg="#f6f7fa", fg=TEXT, font=FONT,
+                     wraplength=425, justify="left").pack(anchor="w",
+                                                          padx=(18, 0))
+        tk.Label(win, text="以后可随时点右上角「使用引导」再次查看。",
+                 bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(
+            anchor="w", padx=pad, pady=(8, 0))
+
+        def close_guide():
+            self._guide_seen = True
+            try:
+                self._save_config()
+            except Exception:
+                pass
+            win.destroy()
+
+        btns = tk.Frame(win, bg=CARD)
+        btns.pack(fill="x", padx=pad, pady=(10, pad))
+        ttk.Button(btns, text="开始使用", style="Accent.TButton",
+                   command=close_guide).pack(side="right")
+        ttk.Button(btns, text="印章制作", style="Tool.TButton",
+                   command=lambda: (close_guide(),
+                                    self.open_seal_maker())).pack(
+            side="right", padx=(0, 6))
+        win.protocol("WM_DELETE_WINDOW", close_guide)
+        win.bind("<Escape>", lambda _e: close_guide())
+        win.update_idletasks()
+        try:
+            x = self.root.winfo_rootx() + max(
+                0, (self.root.winfo_width() - win.winfo_reqwidth()) // 2)
+            y = self.root.winfo_rooty() + max(
+                0, (self.root.winfo_height() - win.winfo_reqheight()) // 2)
+            win.geometry(f"+{x}+{y}")
+        except Exception:
+            pass
+        win.focus_force()
+        return win
+
+    def open_seal_maker(self):
+        if self._maker_win is not None and self._maker_win.winfo_exists():
+            self._maker_win.lift()
+            self._maker_win.focus_force()
+            return self._maker_win
+
+        def on_use(path):
+            self.set_seal(path)
+            self.status.config(text="已应用制作的印章，可继续调整或开始盖章")
+
+        win = SealMakerDialog(self.root, on_use=on_use)
+        self._maker_win = win
+        try:
+            win.update_idletasks()
+            x = self.root.winfo_rootx() + max(
+                0, (self.root.winfo_width() - win.winfo_reqwidth()) // 2)
+            y = self.root.winfo_rooty() + max(
+                0, (self.root.winfo_height() - win.winfo_reqheight()) // 2)
+            win.geometry(f"+{x}+{y}")
+        except Exception:
+            pass
+        win.focus_force()
+        return win
+
     # ---------------- 检查更新 ----------------
     def _auto_check_update(self):
         if self._no_update_check:
@@ -1155,7 +1642,7 @@ class App:
                 if reason == "unavailable":
                     messagebox.showinfo(
                         "检查更新",
-                        "暂时无法从 GitHub 获取版本信息（仓库为私有或接口受限）。\n"
+                        "暂时无法从 GitHub 获取版本信息（接口受限或发布页不可用）。\n"
                         "请前往发布页查看最新版本。")
                 else:
                     messagebox.showinfo("检查更新", "无法连接更新服务器，请稍后再试。")
@@ -1210,8 +1697,10 @@ def main():
         pass
     app = App(root)
 
+    self_test = None
     if len(sys.argv) >= 3 and sys.argv[1] == "--self-test":
         folder = Path(sys.argv[2])
+        self_test = {"folder": folder, "ok": False}
         if folder.is_dir():
             app._add_paths(sorted(p for p in folder.iterdir()
                                   if p.suffix.lower() == ".pdf"))
@@ -1227,13 +1716,19 @@ def main():
             try:
                 root.attributes("-topmost", True)
                 root.update()
-                if app.seal_img and app.pdfs:
-                    seal_pdf.stamp_pdf(app.pdfs[0], app.current_seal(),
-                                       app.build_cfg(), folder / "out_gui")
+                if not (app.seal_img and app.pdfs):
+                    raise RuntimeError("未加载到印章或 PDF 示例")
+                out = seal_pdf.stamp_pdf(
+                    app.pdfs[0], app.current_seal(), app.build_cfg(),
+                    folder / "out_gui",
+                    password=app.pdf_passwords.get(app._key(app.pdfs[0])))
+                if out is None:
+                    raise RuntimeError("盖章未生成输出文件")
                 from PIL import ImageGrab
                 x, y = root.winfo_rootx(), root.winfo_rooty()
                 w, h = root.winfo_width(), root.winfo_height()
                 ImageGrab.grab(bbox=(x, y, x + w, y + h)).save(folder / "gui.png")
+                self_test["ok"] = True
             except Exception as e:
                 print("自检失败", e)
             root.destroy()
@@ -1241,6 +1736,8 @@ def main():
         root.after(1200, shot)
 
     root.mainloop()
+    if self_test is not None and not self_test["ok"]:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@
 
 import argparse
 import io
+import math
 import re
 import sys
 import time
@@ -23,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pymupdf
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 MM = 72.0 / 25.4  # 1 毫米 = 2.8346 pt
 
@@ -73,6 +74,15 @@ def collect_pdfs(items, recursive=False):
             seen.add(key)
             uniq.append(f)
     return uniq
+
+
+def pdf_needs_password(pdf_path):
+    """PDF 是否需要打开密码（不修改文件）。"""
+    doc = pymupdf.open(pdf_path)
+    try:
+        return bool(doc.needs_pass)
+    finally:
+        doc.close()
 
 
 def load_seal(path, opacity=1.0):
@@ -151,6 +161,115 @@ def trim_seal(img, threshold=245):
     if not bbox or bbox == (0, 0, w, h):
         return img
     return img.crop(bbox)
+
+
+_SEAL_FONT_CANDIDATES = (
+    r"C:\Windows\Fonts\msyhbd.ttc",
+    r"C:\Windows\Fonts\simhei.ttf",
+    r"C:\Windows\Fonts\simsun.ttc",
+    r"C:\Windows\Fonts\msyh.ttc",
+)
+
+
+def make_round_seal(name, subtitle="合同专用章", size=600, color=SEAL_RED,
+                    font_path=None):
+    """生成透明背景的圆形电子印章（RGBA）。
+
+    name 为单位名称，沿上方圆弧逐字排列；subtitle 为下方横排文字（可留空）；
+    size 为输出边长（像素）。生成的图片仅作素材参考，样式请按实际印章核对。
+    """
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("单位名称不能为空")
+    subtitle = (subtitle or "").strip()
+    size = int(size)
+    if size < 120:
+        raise ValueError("印章尺寸至少 120 像素")
+    if font_path is None:
+        font_path = next((p for p in _SEAL_FONT_CANDIDATES
+                          if Path(p).is_file()), None)
+
+    def load_font(px):
+        px = max(8, int(px))
+        if font_path:
+            try:
+                return ImageFont.truetype(font_path, px)
+            except Exception:
+                pass
+        try:
+            return ImageFont.load_default(px)
+        except Exception:
+            return ImageFont.load_default()
+
+    n = size * 2  # 2 倍超采样，缩小后边缘更平滑
+    canvas = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    fill = tuple(color[:3]) + (255,)
+    cx = cy = n / 2.0
+
+    # 外圈圆环
+    m = n * 0.05
+    draw.ellipse((m, m, n - m, n - m), outline=fill,
+                 width=max(2, int(n * 0.032)))
+
+    # 五角星
+    star_cy = cy - n * 0.06
+    r_out = n * 0.175
+    r_in = r_out * 0.382
+    pts = []
+    for i in range(10):
+        r = r_out if i % 2 == 0 else r_in
+        ang = math.radians(-90 + i * 36)
+        pts.append((cx + r * math.cos(ang), star_cy + r * math.sin(ang)))
+    draw.polygon(pts, fill=fill)
+
+    # 单位名称：沿上方圆弧逐字旋转排布
+    chars = list(name)
+    span = min(236.0, max(72.0, 23.0 * len(chars)))
+    radius = n * 0.34
+    if len(chars) > 1:
+        step = span / (len(chars) - 1)
+        fpx = min(n * 0.112, math.radians(step) * radius * 0.94)
+    else:
+        step = 0.0
+        fpx = n * 0.112
+    fpx = max(10.0, fpx)
+    name_font = load_font(fpx)
+    stroke = max(1, int(fpx * 0.012))
+    for i, ch in enumerate(chars):
+        theta_deg = (-span / 2.0 + i * step) if len(chars) > 1 else 0.0
+        theta = math.radians(theta_deg)
+        x = cx + radius * math.sin(theta)
+        y = cy - radius * math.cos(theta)
+        tile = int(fpx * 1.9)
+        timg = Image.new("RGBA", (tile, tile), (0, 0, 0, 0))
+        ImageDraw.Draw(timg).text(
+            (tile / 2, tile / 2), ch, font=name_font, fill=fill,
+            anchor="mm", stroke_width=stroke, stroke_fill=fill)
+        timg = timg.rotate(-theta_deg, resample=Image.BICUBIC, expand=True)
+        canvas.alpha_composite(
+            timg, (int(round(x - timg.width / 2)),
+                   int(round(y - timg.height / 2))))
+
+    # 下方横排文字（如 合同专用章）
+    if subtitle:
+        spx = n * 0.098
+        max_w = n * 0.92
+        while spx > n * 0.04:
+            sfont = load_font(spx)
+            try:
+                w = draw.textlength(subtitle, font=sfont)
+            except Exception:
+                w = spx * len(subtitle)
+            if w <= max_w:
+                break
+            spx -= max(1.0, n * 0.004)
+        sfont = load_font(spx)
+        draw.text((cx, cy + n * 0.33), subtitle, font=sfont, fill=fill,
+                  anchor="mm", stroke_width=max(1, int(spx * 0.015)),
+                  stroke_fill=fill)
+
+    return canvas.resize((size, size), Image.LANCZOS)
 
 
 def prepare_seal(img, mode="auto", threshold=236, trim=False):
@@ -368,7 +487,7 @@ def stamp_pdf(pdf_path, seal_img, cfg: SealSettings, outdir, cache=None,
     doc = pymupdf.open(pdf_path)
     try:
         if doc.needs_pass:
-            if password and doc.authenticate(password):
+            if password is not None and doc.authenticate(password):
                 pass
             else:
                 raise RuntimeError("文件有密码，需要提供密码")
@@ -388,8 +507,18 @@ def stamp_pdf(pdf_path, seal_img, cfg: SealSettings, outdir, cache=None,
 def main():
     ap = argparse.ArgumentParser(
         description="批量给 PDF 加盖电子骑缝章（按页数均分印章，逐页贴页边）")
-    ap.add_argument("pdf", nargs="+", help="PDF 文件、文件夹或通配符")
-    ap.add_argument("-s", "--seal", required=True, help="印章图片（推荐透明 PNG）")
+    ap.add_argument("pdf", nargs="*", help="PDF 文件、文件夹或通配符")
+    ap.add_argument("-s", "--seal", help="印章图片（推荐透明 PNG）")
+    ap.add_argument("--make-seal", metavar="名称",
+                    help="不处理 PDF，而是生成一枚圆形电子印章 PNG 后退出")
+    ap.add_argument("--make-seal-out", default="印章.png",
+                    help="配合 --make-seal 的输出文件（默认 印章.png）")
+    ap.add_argument("--make-seal-sub", default="合同专用章",
+                    help="配合 --make-seal 的下方文字（默认 合同专用章）")
+    ap.add_argument("--make-seal-size", type=int, default=600,
+                    help="配合 --make-seal 的边长像素（默认 600）")
+    ap.add_argument("--make-seal-color", choices=["red", "blue"],
+                    default="red", help="配合 --make-seal 的颜色（默认 red）")
     ap.add_argument("-o", "--outdir", help="输出目录（默认与源文件同目录）")
     ap.add_argument("--side", choices=["right", "left"], default="right")
     ap.add_argument("--size", type=float, default=40, help="印章直径（mm），默认 40")
@@ -421,6 +550,27 @@ def main():
                     help="添加文件夹时递归处理子目录")
     ap.add_argument("--password", help="PDF 打开密码（如有）")
     args = ap.parse_args()
+
+    if args.make_seal:
+        color = (28, 64, 160) if args.make_seal_color == "blue" else SEAL_RED
+        try:
+            img = make_round_seal(args.make_seal, args.make_seal_sub,
+                                  size=args.make_seal_size, color=color)
+            out = Path(args.make_seal_out)
+            if out.suffix.lower() != ".png":
+                out = out.with_suffix(".png")
+            if out.parent and not out.parent.exists():
+                out.parent.mkdir(parents=True, exist_ok=True)
+            img.save(out)
+        except Exception as e:
+            sys.exit(f"[失败] 生成印章失败：{e}")
+        print(f"[完成] 已生成印章：{out}")
+        return
+
+    if not args.pdf:
+        ap.error("需要提供 PDF 文件（或使用 --make-seal 生成印章）")
+    if not args.seal:
+        ap.error("需要提供印章图片 -s/--seal（或使用 --make-seal 生成印章）")
 
     cfg = SealSettings(side=args.side, size=args.size, margin=args.margin,
                        pos=args.pos, group=args.group, reverse=args.reverse,

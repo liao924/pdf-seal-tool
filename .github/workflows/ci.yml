@@ -26,5 +26,8 @@ jobs:
       - name: 运行单元测试
         run: python -m unittest discover -s tests -v
 
+      - name: GUI 冒烟测试
+        run: python tests/gui_smoke.py
+
       - name: 校验源码可编译
         run: python -m py_compile seal_gui.py seal_pdf.py update_check.py

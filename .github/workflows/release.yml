@@ -38,6 +38,9 @@ jobs:
       - name: 打包便携版与安装版
         run: python build.py onefile onedir
 
+      - name: 安装版 GUI 冒烟测试
+        run: python tests/gui_smoke.py --exe
+
       - name: 生成安装包
         shell: pwsh
         run: |
@@ -45,6 +48,10 @@ jobs:
           if (-not $ver) { $ver = "0.0.0" }
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$ver" installer.iss
           Copy-Item "dist\PDF骑缝章.exe" "dist\PDF-Seal-v$ver.exe" -Force
+          $lines = foreach ($f in (Get-ChildItem "dist\PDF-Seal-*.exe" | Sort-Object Name)) {
+            "{0}  {1}" -f (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower(), $f.Name
+          }
+          $lines | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ascii
 
       - name: 发布 Release
         uses: softprops/action-gh-release@v2
@@ -52,6 +59,7 @@ jobs:
           files: |
             dist/PDF-Seal-Setup-v*.exe
             dist/PDF-Seal-v*.exe
+            dist/SHA256SUMS.txt
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
