@@ -267,7 +267,12 @@ async function renderPreviewPage() {
     const base = page.getViewport({ scale: 1 });
     preview.Vw = base.width;
     preview.Vh = base.height;
-    const avail = Math.max(160, Math.min($('previewCard').clientWidth - 26, 520));
+    let avail = Math.max(160, Math.min($('previewCard').clientWidth - 26, 520));
+    if (window.innerWidth >= 960) {
+      // 电脑宽屏：放大预览，但保证整页在窗口内可见
+      avail = Math.min(Math.max(avail, Math.min($('previewCard').clientWidth - 30, 760)),
+        Math.max(240, window.innerHeight - 230) * (base.width / base.height));
+    }
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const vp = page.getViewport({ scale: (avail * dpr) / base.width });
     const canvas = $('previewCanvas');
