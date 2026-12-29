@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#b3201b">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="PDF骑缝章">
+<link rel="apple-touch-icon" href="./icons/icon-180.png">
+<link rel="icon" href="./icons/icon-192.png">
+<link rel="manifest" href="./manifest.webmanifest">
+<title>PDF 骑缝章</title>
+<style>
+  :root { --red: #b3201b; --bg: #f6f1ec; --card: #fff; --text: #2a2320; --muted: #7d716b; --line: #e6dcd4; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; padding-bottom: env(safe-area-inset-bottom); }
+  header { background: linear-gradient(135deg, #b3201b, #7e1512); color: #fff; padding: 18px 16px 14px; }
+  header h1 { margin: 0; font-size: 20px; }
+  header p { margin: 2px 0 0; font-size: 12px; opacity: .85; }
+  main { max-width: 560px; margin: 0 auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
+  .file-btn { display: block; width: 100%; padding: 12px; border: 1px dashed #c9b8ad; border-radius: 10px; text-align: center; color: var(--red); font-weight: 600; background: #fffaf7; cursor: pointer; }
+  .file-btn:active { background: #fdeeea; }
+  .hint { color: var(--muted); font-size: 13px; margin-top: 6px; word-break: break-all; }
+  details summary { font-weight: 600; cursor: pointer; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
+  .field { display: flex; flex-direction: column; gap: 3px; font-size: 13px; color: var(--muted); }
+  .field input, .field select { width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: 8px; font-size: 15px; color: var(--text); background: #fff; }
+  .field.wide { grid-column: 1 / -1; }
+  .checks { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 14px; }
+  .checks label { display: flex; align-items: center; gap: 5px; color: var(--text); }
+  button.primary { width: 100%; padding: 13px; border: 0; border-radius: 12px; background: var(--red); color: #fff; font-size: 16px; font-weight: 700; cursor: pointer; }
+  button.primary:disabled { opacity: .5; }
+  #status { min-height: 20px; }
+  .bar { height: 6px; background: #eadfd7; border-radius: 3px; overflow: hidden; margin-top: 6px; }
+  .bar > i { display: block; height: 100%; width: 0; background: var(--red); transition: width .15s; }
+  #results { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  #results li { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
+  #results .name { font-weight: 600; word-break: break-all; }
+  #results .err { color: var(--red); font-size: 13px; margin-top: 4px; word-break: break-all; }
+  #results .actions { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+  #results .actions a, #results .actions button { flex: 1; min-width: 110px; text-align: center; padding: 9px; border-radius: 9px; border: 1px solid var(--red); background: #fff; color: var(--red); font-size: 14px; text-decoration: none; cursor: pointer; }
+  #results .actions a { background: var(--red); color: #fff; }
+  footer { text-align: center; color: var(--muted); font-size: 12px; padding: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>PDF 骑缝章</h1>
+  <p>离线处理 · 文件不上传 · 可添加到主屏幕</p>
+</header>
+<main>
+  <section class="card">
+    <label class="file-btn">选择 PDF 文件（可多选）<input id="pdfInput" type="file" accept="application/pdf,.pdf" multiple hidden></label>
+    <div id="fileList" class="hint">未选择文件</div>
+  </section>
+
+  <section class="card">
+    <label class="file-btn">选择印章图片（透明 PNG 最佳）<input id="sealInput" type="file" accept="image/*" hidden></label>
+    <div id="sealInfo" class="hint">未选择印章</div>
+  </section>
+
+  <section class="card">
+    <details open>
+      <summary>盖章设置</summary>
+      <div class="grid">
+        <label class="field">位置
+          <select id="side"><option value="right">右侧页边</option><option value="left">左侧页边</option></select>
+        </label>
+        <label class="field">直径（毫米）
+          <input id="size" type="number" inputmode="decimal" min="5" max="200" step="1" value="40">
+        </label>
+        <label class="field">距边（毫米）
+          <input id="margin" type="number" inputmode="decimal" min="0" max="100" step="1" value="0">
+        </label>
+        <label class="field">垂直位置（%）
+          <input id="pos" type="number" inputmode="decimal" min="0" max="100" step="1" value="50">
+        </label>
+        <label class="field">分组：每 N 页共用一枚章
+          <input id="group" type="number" inputmode="numeric" min="0" step="1" value="0" placeholder="0 = 整份文件一组">
+        </label>
+        <label class="field">不透明度（%）
+          <input id="opacity" type="number" inputmode="decimal" min="1" max="100" step="1" value="100">
+        </label>
+        <label class="field">页码范围
+          <input id="pages" type="text" placeholder="留空 = 全部，如 1-3,5,8-" autocomplete="off">
+        </label>
+        <label class="field">印章背景
+          <select id="bgMode">
+            <option value="auto">自动去白底</option>
+            <option value="white">去白底</option>
+            <option value="red">仅保留红色</option>
+            <option value="none">不处理</option>
+          </select>
+        </label>
+        <div class="checks">
+          <label><input id="duplex" type="checkbox"> 双面打印（偶数页换边）</label>
+          <label><input id="reverse" type="checkbox"> 反转分条顺序</label>
+          <label><input id="trim" type="checkbox" checked> 自动裁掉印章四周空白</label>
+        </div>
+      </div>
+    </details>
+  </section>
+
+  <button id="runBtn" class="primary" type="button">开始盖章</button>
+  <div id="status" class="hint" role="status" aria-live="polite"></div>
+  <div class="bar" id="bar" hidden><i></i></div>
+  <ul id="results"></ul>
+</main>
+<footer>所有处理均在本机浏览器完成，不会上传任何文件</footer>
+<script src="./vendor/pdf-lib.min.js"></script>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

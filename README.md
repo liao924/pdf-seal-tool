@@ -3,9 +3,10 @@
 把一张印章图片沿横向均分成 N 条（N = 页数），第 i 页在页边贴第 i 条，
 所有页的印章位置、大小完全一致。翻页时各页窄条拼合成完整印章。
 
-包含两个入口：
+包含三个入口：
 
 - **桌面客户端** `seal_gui.py`（已打包为 `dist\PDF骑缝章.exe`，双击即用）
+- **手机离线网页版**（PWA，位于 `docs/`，可添加到主屏幕离线使用）
 - **命令行** `seal_pdf.py`（可脚本化、批量处理）
 
 ![界面截图](docs/screenshot.png)
@@ -127,7 +128,19 @@ SHA256 校验值，可用于确认下载文件完整。
 | 同名文件 | 目标已存在时：自动重命名 / 直接覆盖 / 跳过 |
 | 输出到指定目录 | 不勾选则与源文件同目录 |
 
-## 二、命令行
+## 二、手机离线网页版（PWA）
+
+在手机浏览器打开 **https://liao924.github.io/pdf-seal-tool/**（Android / iPhone 均可）：
+
+1. 首次打开后点浏览器菜单「添加到主屏幕」，之后可像 App 一样离线使用；
+2. 选择 PDF（可多选）和印章图片，按需调整「盖章设置」；
+3. 点「开始盖章」，完成后点「保存 PDF」（或「分享 / 存到…」）。
+
+所有处理都在手机浏览器本地完成，文件不会上传。支持位置、直径、距边、垂直位置、
+分组、不透明度、页码范围、双面打印、反转分条、印章去白底 / 仅保留红色 / 自动裁边。
+暂不支持加密 PDF（会提示先解密）和实时预览；源码在 `docs/`。
+
+## 三、命令行
 
 ```bat
 :: 单份 / 多份
@@ -165,7 +178,7 @@ python seal_pdf.py --make-seal "示例科技有限公司" --make-seal-sub "合�
 生成印章用 `--make-seal` `--make-seal-out` `--make-seal-sub`
 `--make-seal-size` `--make-seal-color red|blue`。
 
-## 三、注意
+## 四、注意
 
 1. 印章图片四周不要留太多空白，否则分条会偏；客户端与命令行默认会自动裁边，
    如原图边缘有特殊留白需要保留，可在客户端取消勾选「自动裁掉印章四周空白」
@@ -179,7 +192,7 @@ python seal_pdf.py --make-seal "示例科技有限公司" --make-seal-sub "合�
 5. 部分杀毒软件可能对 PyInstaller 打包的 exe 误报，属正常现象；也可直接
    运行 `python seal_gui.py`。
 
-## 四、常见问题
+## 五、常见问题
 
 **没有印章图片怎么办？**
 点右上角「印章制作」，输入单位名称即可生成圆形电子印章并直接应用；也可用命令行
@@ -208,7 +221,7 @@ python seal_pdf.py --make-seal "示例科技有限公司" --make-seal-sub "合�
 PyInstaller 打包的程序偶尔会被误报，可添加信任，或安装 Python 后直接运行
 `python seal_gui.py`。
 
-## 五、开发 / 打包
+## 六、开发 / 打包
 
 依赖：
 
@@ -223,6 +236,10 @@ pip install -r requirements-dev.txt    :: 额外包含 pyinstaller
 python -m unittest discover -s tests -v
 python tests/gui_smoke.py              :: GUI 冒烟测试（源码版）
 python tests/gui_smoke.py --exe        :: GUI 冒烟测试（已打包安装版）
+
+:: 手机离线网页版测试（核心逻辑 + 与 Python 版逐页渲染对比）
+node --test tests/pwa_core.test.mjs
+python tests/pwa_render_check.py
 ```
 
 打包（一条命令同时生成便携版与安装版）：
@@ -247,7 +264,7 @@ ISCC.exe installer.iss
 自动跑测试、打包并发布 Release（便携版 `PDF-Seal-v*.exe`、安装版
 `PDF-Seal-Setup-v*.exe` 与校验文件 `SHA256SUMS.txt`）。
 
-## 六、更新记录
+## 七、更新记录
 
 - **v1.5.0**：客户端支持加密 PDF（输入密码后预览并盖章）、文件列表拖动排序、
   窗口置顶与首次使用引导、印章制作小工具（生成圆形电子印章 PNG）、
@@ -262,6 +279,6 @@ ISCC.exe installer.iss
 - **v1.1.0**：拖拽导入与安装向导
 - **v1.0.0**：初始版本（桌面客户端 + 命令行）
 
-## 七、许可
+## 八、许可
 
 本项目采用 [MIT License](LICENSE)。

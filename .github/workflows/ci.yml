@@ -31,3 +31,12 @@ jobs:
 
       - name: 校验源码可编译
         run: python -m py_compile seal_gui.py seal_pdf.py update_check.py
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: 网页版核心测试与渲染对比
+        run: |
+          node --test tests/pwa_core.test.mjs
+          python tests/pwa_render_check.py

@@ -1,0 +1,15 @@
+{
+  "name": "PDF 骑缝章",
+  "short_name": "PDF骑缝章",
+  "description": "在手机上离线给 PDF 加盖电子骑缝章，文件不上传",
+  "lang": "zh-CN",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f6f1ec",
+  "theme_color": "#b3201b",
+  "icons": [
+    { "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "./icons/icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
