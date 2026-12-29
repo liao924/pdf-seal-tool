@@ -410,7 +410,16 @@ def place_strip(page, strip, cfg: SealSettings, n_strips, seal_img, side=None):
         x_edge = pr.x0 + cfg.margin * MM
         rect = pymupdf.Rect(x_edge, top, x_edge + sw, top + seal_h)
 
-    page.insert_image(rect, stream=strip, overlay=True)
+    rot = page.rotation % 360
+    if rot:
+        # insert_image 的 rect 用的是未旋转页面坐标：换算回未旋转坐标，
+        # 并把分条图逆时针预旋转，抵消页面旋转后印迹保持正立
+        buf = io.BytesIO()
+        Image.open(io.BytesIO(strip)).rotate(rot, expand=True).save(buf, format="PNG")
+        page.insert_image(rect * page.derotation_matrix, stream=buf.getvalue(),
+                          overlay=True)
+    else:
+        page.insert_image(rect, stream=strip, overlay=True)
 
 
 def stamp_document(doc, seal_img, cfg: SealSettings, cache=None,

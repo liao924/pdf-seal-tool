@@ -440,5 +440,52 @@ class TestCollectRecursive(unittest.TestCase):
             self.assertEqual(deep, {"top.pdf", "inner.pdf"})
 
 
+class TestRotatedPages(unittest.TestCase):
+    def test_stamp_on_rotated_pages_uses_visual_position(self):
+        """旋转页（/Rotate 90/180/270）应按显示出来的位置盖章。"""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            src = d / "seal.png"
+            make_seal().save(src)
+            name = d / "rot.pdf"
+            doc = pymupdf.open()
+            for rot in (90, 180, 270):
+                page = doc.new_page(width=595, height=842)
+                page.set_rotation(rot)
+            doc.save(name)
+            doc.close()
+            seal = sp.load_seal(src)
+            # group=1：每页单独一组，每页贴完整印章，便于按整章位置核对
+            out = sp.stamp_pdf(name, seal, sp.SealSettings(size=40, group=1),
+                               d / "out")
+            doc = pymupdf.open(out)
+            try:
+                for i, rot in enumerate((90, 180, 270)):
+                    page = doc[i]
+                    self.assertEqual(page.rotation, rot)
+                    vw, vh = page.rect.width, page.rect.height
+                    seal_h = 40 * sp.MM
+                    seal_w = seal_h * 200 / 80  # make_seal 是 200x80
+                    ex0 = vw - seal_w * 0.75
+                    ex1 = vw - seal_w * 0.25
+                    ey0 = (vh - seal_h) / 2 + seal_h * 0.25
+                    ey1 = (vh - seal_h) / 2 + seal_h * 0.75
+                    pix = page.get_pixmap(dpi=72, alpha=False)
+                    xs, ys = [], []
+                    for y in range(pix.height):
+                        for x in range(pix.width):
+                            r, g, b = pix.pixel(x, y)[:3]
+                            if r > 150 and g < 110 and b < 110:
+                                xs.append(x)
+                                ys.append(y)
+                    self.assertTrue(xs, f"rot={rot} 页面上没有印章")
+                    for got, exp in ((min(xs), ex0), (max(xs), ex1),
+                                     (min(ys), ey0), (max(ys), ey1)):
+                        self.assertAlmostEqual(got, exp, delta=3,
+                                               msg=f"rot={rot} 印章位置不对")
+            finally:
+                doc.close()
+
+
 if __name__ == "__main__":
     unittest.main()
