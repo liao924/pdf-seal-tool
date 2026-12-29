@@ -90,7 +90,13 @@ async function runAndDownload(page, file) {
 }
 
 (async () => {
-  const server = spawn('python', ['-m', 'http.server', String(PORT), '--bind', '127.0.0.1'], {
+  // Windows 上 python -m http.server 可能把 .mjs 当 text/plain，浏览器会拒绝模块脚本
+  const serve = [
+    'import http.server, mimetypes',
+    "mimetypes.add_type('text/javascript', '.mjs')",
+    `http.server.ThreadingHTTPServer(('127.0.0.1', ${PORT}), http.server.SimpleHTTPRequestHandler).serve_forever()`,
+  ].join('\n');
+  const server = spawn('python', ['-c', serve], {
     cwd: path.join(root, 'docs'), stdio: 'ignore',
   });
   let browser;
