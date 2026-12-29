@@ -1,6 +1,7 @@
 import { stampPdf, outputName, MM } from './seal-core.js';
 import {
   loadImage, prepareSeal, createStripProvider, trimSeal, makeTextSignature,
+  SIGN_FONTS, loadSignFont,
 } from './seal-image.js';
 
 const $ = (id) => document.getElementById(id);
@@ -487,14 +488,52 @@ $('toolSign').addEventListener('click', () => {
   $('signPad').showModal();
 });
 
+for (const f of SIGN_FONTS) {
+  const o = document.createElement('option');
+  o.value = f.key;
+  o.textContent = f.label;
+  $('signFont').append(o);
+}
+
+let signPreviewToken = 0;
+
+async function refreshSignPreview() {
+  const name = $('signName').value.trim();
+  const key = $('signFont').value;
+  const token = ++signPreviewToken;
+  const c = $('signPreview');
+  if (!name) { c.hidden = true; return; }
+  try { await loadSignFont(key); } catch { /* 字体加载失败时退回系统字体 */ }
+  if (token !== signPreviewToken) return;
+  try {
+    const canvas = makeTextSignature(name, key);
+    c.width = canvas.width;
+    c.height = canvas.height;
+    const ctx = c.getContext('2d');
+    ctx.clearRect(0, 0, c.width, c.height);
+    ctx.drawImage(canvas, 0, 0);
+    c.hidden = false;
+  } catch {
+    c.hidden = true;
+  }
+}
+
 $('toolType').addEventListener('click', () => {
   $('signTypeRow').hidden = !$('signTypeRow').hidden;
-  if (!$('signTypeRow').hidden) $('signName').focus();
+  if (!$('signTypeRow').hidden) {
+    $('signName').focus();
+    refreshSignPreview();
+  }
 });
 
-$('signGenBtn').addEventListener('click', () => {
+$('signName').addEventListener('input', refreshSignPreview);
+$('signFont').addEventListener('change', refreshSignPreview);
+
+$('signGenBtn').addEventListener('click', async () => {
   try {
-    const canvas = makeTextSignature($('signName').value);
+    const key = $('signFont').value;
+    try { await loadSignFont(key); } catch { /* 退回到系统字体 */ }
+    const canvas = makeTextSignature($('signName').value, key);
     activeSignData = canvasData(canvas);
     signSource = 'type';
     activeTool = 'sign';

@@ -284,27 +284,63 @@ def make_round_seal(name, subtitle="合同专用章", size=600, color=SEAL_RED,
     return canvas.resize((size, size), Image.LANCZOS)
 
 
-_SIGN_FONT_CANDIDATES = (
-    r"C:\Windows\Fonts\STXINGKA.TTF",   # 华文行楷
-    r"C:\Windows\Fonts\STXINWEI.TTF",   # 华文新魏
-    r"C:\Windows\Fonts\STKAITI.TTF",
-    r"C:\Windows\Fonts\simkai.ttf",     # 楷体
-    r"C:\Windows\Fonts\simfang.ttf",
+# 可选的签名字体：(参数名, 显示名, 候选字体文件)
+SIGN_FONTS = (
+    ("xingkai", "行楷", (r"C:\Windows\Fonts\STXINGKA.TTF",)),
+    ("xinwei", "新魏", (r"C:\Windows\Fonts\STXINWEI.TTF",)),
+    ("shuti", "舒体", (r"C:\Windows\Fonts\FZSTK.TTF",)),
+    ("kaiti", "楷体", (r"C:\Windows\Fonts\simkai.ttf",
+                       r"C:\Windows\Fonts\STKAITI.TTF")),
+    ("lishu", "隶书", (r"C:\Windows\Fonts\SIMLI.TTF",
+                       r"C:\Windows\Fonts\STLITI.TTF")),
+    ("fangsong", "仿宋", (r"C:\Windows\Fonts\simfang.ttf",)),
+    ("youyuan", "幼圆", (r"C:\Windows\Fonts\SIMYOU.TTF",)),
+)
+_SIGN_FONT_CANDIDATES = tuple(
+    p for _k, _l, ps in SIGN_FONTS for p in ps) + (
     r"C:\Windows\Fonts\simsun.ttc",
     r"C:\Windows\Fonts\msyh.ttc",
 )
 
 
-def make_text_signature(name, font_path=None, size=220, color=(25, 25, 25)):
-    """把姓名渲染成手写体（行楷/楷体）透明背景签名图（RGBA）。"""
+def available_sign_fonts():
+    """返回本机可用的签名字体 [(key, label, path), ...]，按推荐顺序。"""
+    out = []
+    for key, label, paths in SIGN_FONTS:
+        p = next((p for p in paths if Path(p).is_file()), None)
+        if p:
+            out.append((key, label, p))
+    return out
+
+
+def _resolve_sign_font(font=None, font_path=None):
+    if font_path:
+        return font_path
+    if font:
+        name = str(font).strip()
+        for key, label, paths in SIGN_FONTS:
+            if name.lower() == key or name == label:
+                p = next((p for p in paths if Path(p).is_file()), None)
+                if not p:
+                    raise ValueError(f"字体「{label}」未安装，请换一种字体或指定字体文件")
+                return p
+        if Path(name).is_file():
+            return name
+        opts = "、".join(k for k, _l, _p in SIGN_FONTS)
+        raise ValueError(f"未知签名字体：{font}（可选 {opts} 或字体文件路径）")
+    return next((p for p in _SIGN_FONT_CANDIDATES if Path(p).is_file()), None)
+
+
+def make_text_signature(name, font_path=None, size=220, color=(25, 25, 25),
+                        font=None):
+    """把姓名渲染成手写体（行楷/楷体等）透明背景签名图（RGBA）。
+    font 可选 SIGN_FONTS 里的 key 或显示名，也可直接给字体文件路径。"""
     name = (name or "").strip()
     if not name:
         raise ValueError("签名内容不能为空")
     if len(name) > 20:
         raise ValueError("签名内容不能超过 20 个字")
-    if font_path is None:
-        font_path = next((p for p in _SIGN_FONT_CANDIDATES
-                          if Path(p).is_file()), None)
+    font_path = _resolve_sign_font(font, font_path)
     n = int(size)
     if font_path:
         font = ImageFont.truetype(font_path, n)
@@ -633,7 +669,10 @@ def main():
                          "（页码从 1 起，X/Y 为中心点占页面宽高比例，宽为毫米）")
     ap.add_argument("--sign", action="append", default=[], metavar="姓名@页码:X,Y:宽",
                     help="用行楷/楷体生成手写体文本签名并贴到指定位置，可重复")
-    ap.add_argument("--sign-font", help="--sign 使用的手写体字体文件")
+    ap.add_argument("--sign-font",
+                    help="--sign 使用的手写体：xingkai 行楷 / xinwei 新魏 / "
+                         "shuti 舒体 / kaiti 楷体 / lishu 隶书 / fangsong 仿宋 / "
+                         "youyuan 幼圆，或字体文件路径（默认自动选行楷）")
     ap.add_argument("--make-seal", metavar="名称",
                     help="不处理 PDF，而是生成一枚圆形电子印章 PNG 后退出")
     ap.add_argument("--make-seal-out", default="印章.png",
@@ -711,7 +750,7 @@ def main():
             if "@" not in arg:
                 raise ValueError(f"--sign 格式应为 姓名@页码:X,Y:宽度：{arg}")
             text, spec = arg.rsplit("@", 1)
-            img = make_text_signature(text, font_path=args.sign_font)
+            img = make_text_signature(text, font=args.sign_font)
             placements.append(parse_placement_spec(spec, img))
     except Exception as e:
         sys.exit(f"[失败] {e}")

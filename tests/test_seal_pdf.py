@@ -577,6 +577,23 @@ class TestPlacements(unittest.TestCase):
             custom = sp.make_text_signature("李四", font_path=font)
             self.assertGreater(custom.width, 10)
 
+    def test_signature_font_choice(self):
+        fonts = sp.available_sign_fonts()
+        self.assertTrue(fonts)
+        key, label, path = fonts[0]
+        by_key = sp.make_text_signature("张三", font=key)
+        by_label = sp.make_text_signature("张三", font=label)
+        by_path = sp.make_text_signature("张三", font=path)
+        self.assertEqual(by_key.tobytes(), by_label.tobytes())
+        self.assertEqual(by_key.tobytes(), by_path.tobytes())
+        if len(fonts) > 1:
+            other = sp.make_text_signature("张三", font=fonts[1][0])
+            self.assertNotEqual(by_key.size, other.size) if \
+                by_key.size != other.size else \
+                self.assertNotEqual(by_key.tobytes(), other.tobytes())
+        with self.assertRaises(ValueError):
+            sp.make_text_signature("张三", font="不存在的字体")
+
     def test_cli_stamp_and_sign(self):
         import contextlib
         with tempfile.TemporaryDirectory() as d:

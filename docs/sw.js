@@ -1,5 +1,5 @@
 // 修改 docs/ 下任何被缓存的资源后，把版本号加一，已装到主屏幕的设备才会更新
-const CACHE = 'pdf-seal-v3';
+const CACHE = 'pdf-seal-v4';
 const ASSETS = [
   './',
   './index.html',
@@ -9,6 +9,9 @@ const ASSETS = [
   './vendor/pdf-lib.min.js',
   './vendor/pdf.min.mjs',
   './vendor/pdf.worker.min.mjs',
+  './fonts/ZhiMangXing-Regular.woff2',
+  './fonts/LongCang-Regular.woff2',
+  './fonts/MaShanZheng-Regular.woff2',
   './manifest.webmanifest',
   './icons/icon-180.png',
   './icons/icon-192.png',

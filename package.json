@@ -4,6 +4,10 @@
   "type": "module",
   "scripts": {
     "test:web": "node --test tests/pwa_core.test.mjs",
+    "test:e2e": "node tests/pwa_e2e.cjs",
     "deploy:cf": "npx --yes wrangler@3 pages deploy docs --project-name pdf-seal-web --branch main --commit-dirty=true"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.1"
   }
 }

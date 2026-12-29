@@ -141,22 +141,53 @@ function finish(canvas, opts) {
   return out;
 }
 
-// 手写体文本签名：优先系统行楷/楷体，没有则退回浏览器手写体/衬线体
-const SIGN_FONTS = '"STXingkai","华文行楷","STKaiti","华文楷体","KaiTi","楷体","Kaiti SC","STKaiti",cursive,serif';
+// 签名字体：内置 3 款开源手写体（OFL，见 fonts/OFL-*.txt），外加系统行楷/楷体
+export const SIGN_FONTS = [
+  { key: 'zhimangxing', label: '行书（志莽行书）', face: 'PDFSignZM', url: './fonts/ZhiMangXing-Regular.woff2',
+    family: '"PDFSignZM","STXingkai","华文行楷","KaiTi","楷体",cursive,serif' },
+  { key: 'longcang', label: '草书（龙藏体）', face: 'PDFSignLC', url: './fonts/LongCang-Regular.woff2',
+    family: '"PDFSignLC","STXingkai","华文行楷","KaiTi","楷体",cursive,serif' },
+  { key: 'mashanzheng', label: '毛笔楷书（马善政）', face: 'PDFSignMS', url: './fonts/MaShanZheng-Regular.woff2',
+    family: '"PDFSignMS","STKaiti","楷体","KaiTi",cursive,serif' },
+  { key: 'xingkai', label: '系统行楷', family: '"STXingkai","华文行楷","Kaiti SC","KaiTi","楷体",cursive,serif' },
+  { key: 'kaiti', label: '系统楷体', family: '"STKaiti","华文楷体","KaiTi","楷体","Kaiti SC",cursive,serif' },
+];
+const signFontCache = new Map();
+
+/** 懒加载内置签名字体；首次加载后被 Service Worker 缓存，离线也能用。 */
+export function loadSignFont(key) {
+  const f = SIGN_FONTS.find((x) => x.key === key);
+  if (!f || !f.url) return Promise.resolve();
+  if (!signFontCache.has(key)) {
+    const p = (async () => {
+      const face = new FontFace(f.face, `url("${f.url}")`);
+      await face.load();
+      document.fonts.add(face);
+    })();
+    signFontCache.set(key, p);
+    p.catch(() => signFontCache.delete(key));
+  }
+  return signFontCache.get(key);
+}
+
+function signFontStack(key) {
+  return (SIGN_FONTS.find((x) => x.key === key) || SIGN_FONTS[0]).family;
+}
 
 /** 把姓名渲染成透明背景的手写体签名 canvas。 */
-export function makeTextSignature(text) {
+export function makeTextSignature(text, fontKey) {
   const name = String(text || '').trim();
   if (!name) throw new Error('请输入姓名');
   if ([...name].length > 20) throw new Error('签名内容不能超过 20 个字');
   const px = 120;
+  const family = signFontStack(fontKey);
   const measure = newCanvas(10, 10).getContext('2d');
-  measure.font = `${px}px ${SIGN_FONTS}`;
+  measure.font = `${px}px ${family}`;
   const w = Math.ceil(measure.measureText(name).width) + Math.ceil(px * 0.35);
   const h = Math.ceil(px * 1.5);
   const c = newCanvas(w, Math.ceil(h));
   const ctx = c.getContext('2d');
-  ctx.font = `${px}px ${SIGN_FONTS}`;
+  ctx.font = `${px}px ${family}`;
   ctx.fillStyle = 'rgb(25,25,25)';
   ctx.textBaseline = 'middle';
   ctx.fillText(name, Math.ceil(px * 0.15), h / 2);

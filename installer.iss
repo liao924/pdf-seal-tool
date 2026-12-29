@@ -4,7 +4,7 @@
 ; 前置：先运行 python build.py onedir 生成 dist\onedir\PDF骑缝章
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.0"
+  #define MyAppVersion "1.6.0"
 #endif
 
 #define MyAppName "PDF 电子骑缝章"

@@ -40,3 +40,8 @@ jobs:
         run: |
           node --test tests/pwa_core.test.mjs
           python tests/pwa_render_check.py
+
+      - name: 网页版端到端测试（无头 Edge）
+        run: |
+          npm install --no-audit --no-fund
+          node tests/pwa_e2e.cjs

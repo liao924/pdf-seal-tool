@@ -249,6 +249,7 @@ class App:
         self._sel_place = None
         self._place_mode = None   # 'seal' | 'sign' | None
         self._sign_btn = "pad"    # 'pad' 手写 / 'type' 输入姓名
+        self._sign_font_key = None
         self._sign_img = None
         self._preview_geom = None
         self._drag_place = None
@@ -1418,16 +1419,101 @@ class App:
         if not self.pdfs:
             messagebox.showinfo("提示", "请先添加要处理的 PDF 文件。")
             return
-        name = simpledialog.askstring("输入签名", "请输入姓名（行楷/楷体生成手写签名）：",
-                                      parent=self.root)
-        if name is None:
+        fonts = seal_pdf.available_sign_fonts()
+        if not fonts:
+            name = simpledialog.askstring("输入签名", "请输入姓名：",
+                                          parent=self.root)
+            if name is None:
+                return
+            try:
+                img = seal_pdf.make_text_signature(name)
+            except Exception as e:
+                messagebox.showerror("无法生成签名", str(e))
+                return
+            self._accept_sign(img, "签名已生成：点击预览页上的位置放置", "type")
             return
-        try:
-            img = seal_pdf.make_text_signature(name)
-        except Exception as e:
-            messagebox.showerror("无法生成签名", str(e))
-            return
-        self._accept_sign(img, "签名已生成：点击预览页上的位置放置", "type")
+        keys = [k for k, _l, _p in fonts]
+        labels = [l for _k, l, _p in fonts]
+        win = tk.Toplevel(self.root)
+        win.title("输入签名")
+        win.configure(bg=CARD)
+        win.transient(self.root)
+        win.resizable(False, False)
+        row = tk.Frame(win, bg=CARD)
+        row.pack(fill="x", padx=14, pady=(12, 0))
+        tk.Label(row, text="姓名", bg=CARD, fg=MUTED,
+                 font=FONT).pack(side="left")
+        name_var = tk.StringVar()
+        ent = tk.Entry(row, textvariable=name_var, font=FONT, width=14,
+                       relief="solid", bd=1, highlightthickness=0)
+        ent.pack(side="left", padx=(6, 12))
+        tk.Label(row, text="字体", bg=CARD, fg=MUTED,
+                 font=FONT).pack(side="left")
+        font_var = tk.StringVar()
+        default_label = next(
+            (l for k, l in zip(keys, labels) if k == self._sign_font_key),
+            labels[0])
+        font_var.set(default_label)
+        cb = ttk.Combobox(row, textvariable=font_var, values=labels,
+                          state="readonly", width=10, font=FONT)
+        cb.pack(side="left", padx=(6, 0))
+        pv = tk.Canvas(win, width=360, height=110, bg="#fffaf7",
+                       highlightthickness=1, highlightbackground=LINE)
+        pv.pack(padx=14, pady=(10, 0))
+
+        def current_key():
+            return keys[labels.index(font_var.get())] \
+                if font_var.get() in labels else keys[0]
+
+        def refresh(*_):
+            pv.delete("all")
+            name = name_var.get().strip()
+            if not name:
+                pv.create_text(180, 55, text="输入姓名后这里预览签名字体",
+                               fill=MUTED, font=FONT)
+                return
+            try:
+                img = seal_pdf.make_text_signature(name, font=current_key())
+            except Exception as e:
+                pv.create_text(180, 55, text=str(e), fill=ACCENT, font=FONT,
+                               width=330)
+                return
+            t = img.copy()
+            t.thumbnail((336, 98), Image.LANCZOS)
+            bg = Image.new("RGBA", t.size, (255, 255, 255, 255))
+            bg.alpha_composite(t)
+            self._sign_prev_img = ImageTk.PhotoImage(bg.convert("RGB"))
+            pv.create_image(180, 55, image=self._sign_prev_img,
+                            anchor="center")
+
+        name_var.trace_add("write", refresh)
+        font_var.trace_add("write", refresh)
+
+        def ok():
+            name = name_var.get().strip()
+            if not name:
+                messagebox.showinfo("提示", "请输入姓名。", parent=win)
+                return
+            try:
+                img = seal_pdf.make_text_signature(name, font=current_key())
+            except Exception as e:
+                messagebox.showerror("无法生成签名", str(e), parent=win)
+                return
+            self._sign_font_key = current_key()
+            label = font_var.get()
+            win.destroy()
+            self._accept_sign(
+                img, f"签名（{label}）已生成：点击预览页上的位置放置", "type")
+
+        btns = tk.Frame(win, bg=CARD)
+        btns.pack(fill="x", padx=14, pady=12)
+        ttk.Button(btns, text="确定", style="Accent.TButton",
+                   command=ok).pack(side="right")
+        ttk.Button(btns, text="取消", style="Tool.TButton",
+                   command=win.destroy).pack(side="right", padx=(0, 8))
+        ent.bind("<Return>", lambda e: ok())
+        refresh()
+        ent.focus_set()
 
     def _place_bbox(self, p):
         g = self._preview_geom
