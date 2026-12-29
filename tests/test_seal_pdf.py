@@ -579,7 +579,12 @@ class TestPlacements(unittest.TestCase):
 
     def test_signature_font_choice(self):
         fonts = sp.available_sign_fonts()
-        self.assertTrue(fonts)
+        if not fonts:
+            # 无中文字体的环境（如 CI）：用默认字体仍能生成，未知字体名报错
+            self.assertGreater(sp.make_text_signature("张三").width, 10)
+            with self.assertRaises(ValueError):
+                sp.make_text_signature("张三", font="不存在的字体")
+            return
         key, label, path = fonts[0]
         by_key = sp.make_text_signature("张三", font=key)
         by_label = sp.make_text_signature("张三", font=label)
