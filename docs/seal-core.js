@@ -91,6 +91,17 @@ export function planPlacement(cfg, page, pno, nStrips, imgW, imgH) {
   return { vx, vy: top, vw: sw, vh: sealH };
 }
 
+/**
+ * 单页签章/签名：把中心点比例 (x, y) + 宽（mm）换算成视觉矩形。
+ * page: { width, height, rotation }，imgW/imgH 为图片像素尺寸。
+ */
+export function placementRect(page, item, imgW, imgH) {
+  const { width: Vw, height: Vh } = visualSize(page.width, page.height, page.rotation || 0);
+  const w = item.width * MM;
+  const h = w * imgH / Math.max(1, imgW);
+  return { vx: Vw * item.x - w / 2, vy: Vh * item.y - h / 2, vw: w, vh: h };
+}
+
 /** 把视觉矩形换算成 pdf-lib drawImage 的参数（含旋转页）。 */
 export function toDrawParams(rect, W, H, rotation) {
   const rot = ((rotation % 360) + 360) % 360;
@@ -126,12 +137,16 @@ export function outputName(stem, cfg, index = 1, sealName = '') {
 
 /**
  * 给 PDF 字节盖章，返回新的 PDF 字节。
- * deps: { PDFLib, getStrips(n) -> Promise<Uint8Array[]> }（PNG 字节，按页分成 n 条）
+ * deps: { PDFLib, sealSize, getStrips(n) -> Promise<Uint8Array[]> }（PNG 字节，按页分成 n 条）；
+ * 只贴单页签章/签名时可省略 getStrips/sealSize，改传 cfg.placements:
+ *   [{ page, x, y, width(mm), png: Uint8Array, w: 像素宽, h: 像素高 }]
  */
 export async function stampPdf(pdfBytes, cfg, deps, opts = {}) {
-  const { PDFLib, getStrips } = deps;
+  const { PDFLib } = deps;
   const { PDFDocument, degrees } = PDFLib;
   const c = { ...DEFAULT_CONFIG, ...cfg };
+  const placements = c.placements || [];
+  const hasSeal = !!(deps.getStrips && (deps.sealSize || deps.getSealSize));
   let doc;
   try {
     doc = await PDFDocument.load(pdfBytes, { updateMetadata: false });
@@ -141,29 +156,46 @@ export async function stampPdf(pdfBytes, cfg, deps, opts = {}) {
     }
     throw e;
   }
-  const pages = parsePages(c.pages, doc.getPageCount());
-  if (!pages.length) throw new Error('没有符合页码范围的页面');
-  const total = pages.length;
-  const { w: imgW, h: imgH } = deps.sealSize || await deps.getSealSize();
+  const pages = hasSeal ? parsePages(c.pages, doc.getPageCount()) : [];
+  if (hasSeal && !pages.length) throw new Error('没有符合页码范围的页面');
+  if (!hasSeal && !placements.length) throw new Error('没有可盖章的内容');
+  const pageCount = doc.getPageCount();
+  const total = pages.length + placements.length;
   let done = 0;
   if (opts.onProgress) opts.onProgress(0, total);
-  for (const group of pageGroups(doc.getPageCount(), c.group, pages)) {
-    const n = group.length;
-    let strips = await getStrips(n);
-    if (c.reverse) strips = [...strips].reverse();
-    for (let i = 0; i < n; i++) {
-      if (opts.shouldStop && opts.shouldStop()) throw new Error('已取消');
-      const pno = group[i];
-      const page = doc.getPage(pno);
-      const { width: W, height: H } = page.getSize();
-      const rotation = page.getRotation().angle;
-      const rect = planPlacement(c, { width: W, height: H, rotation }, pno, n, imgW, imgH);
-      const params = toDrawParams(rect, W, H, rotation);
-      const png = await doc.embedPng(strips[i]);
-      page.drawImage(png, { ...params, rotate: degrees(params.rotate) });
-      done++;
-      if (opts.onProgress) opts.onProgress(done, total);
+  if (hasSeal) {
+    const { w: imgW, h: imgH } = deps.sealSize || await deps.getSealSize();
+    for (const group of pageGroups(pageCount, c.group, pages)) {
+      const n = group.length;
+      let strips = await deps.getStrips(n);
+      if (c.reverse) strips = [...strips].reverse();
+      for (let i = 0; i < n; i++) {
+        if (opts.shouldStop && opts.shouldStop()) throw new Error('已取消');
+        const pno = group[i];
+        const page = doc.getPage(pno);
+        const { width: W, height: H } = page.getSize();
+        const rotation = page.getRotation().angle;
+        const rect = planPlacement(c, { width: W, height: H, rotation }, pno, n, imgW, imgH);
+        const params = toDrawParams(rect, W, H, rotation);
+        const png = await doc.embedPng(strips[i]);
+        page.drawImage(png, { ...params, rotate: degrees(params.rotate) });
+        done++;
+        if (opts.onProgress) opts.onProgress(done, total);
+      }
     }
+  }
+  for (const item of placements) {
+    if (item.page < 0 || item.page >= pageCount || !item.png) continue;
+    if (opts.shouldStop && opts.shouldStop()) throw new Error('已取消');
+    const page = doc.getPage(item.page);
+    const { width: W, height: H } = page.getSize();
+    const rotation = page.getRotation().angle;
+    const rect = placementRect({ width: W, height: H, rotation }, item, item.w, item.h);
+    const params = toDrawParams(rect, W, H, rotation);
+    const png = await doc.embedPng(item.png);
+    page.drawImage(png, { ...params, rotate: degrees(params.rotate) });
+    done++;
+    if (opts.onProgress) opts.onProgress(done, total);
   }
   return await doc.save();
 }

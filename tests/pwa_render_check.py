@@ -24,7 +24,16 @@ CASES = {
               reverse=True, duplex=True),
     "C": dict(side="right", size=40, margin=2, pos=0.5, pages="1-3,5",
               duplex=True),
+    "D": dict(),  # 单页签章/签名，见 D_PLACEMENTS
 }
+# 与 tests/pwa_core.test.mjs 中 D 的 placements 保持一致
+D_PLACEMENTS = [
+    (0, 0.3, 0.3, 40),
+    (0, 0.7, 0.65, 25),
+    (1, 0.5, 0.5, 50),
+    (2, 0.7, 0.7, 30),
+    (3, 0.2, 0.8, 45),
+]
 
 
 def render(path, pno):
@@ -52,9 +61,19 @@ def main():
     ref_dir.mkdir(exist_ok=True)
     failed = False
     for key, kw in CASES.items():
-        ref = seal_pdf.stamp_pdf(OUT / f"src_{key}.pdf", seal,
-                                 seal_pdf.SealSettings(**kw), ref_dir,
-                                 index=1, seal_name="seal")
+        if key == "D":
+            placements = [
+                seal_pdf.Placement(image=seal, page=p, x=x, y=y, width=w)
+                for p, x, y, w in D_PLACEMENTS
+            ]
+            ref = seal_pdf.stamp_pdf(
+                OUT / "src_D.pdf", None,
+                seal_pdf.SealSettings(suffix="_D", placements=placements),
+                ref_dir, index=1, seal_name="")
+        else:
+            ref = seal_pdf.stamp_pdf(OUT / f"src_{key}.pdf", seal,
+                                     seal_pdf.SealSettings(**kw), ref_dir,
+                                     index=1, seal_name="seal")
         js_out = OUT / f"out_{key}.pdf"
         if page_count(js_out) != page_count(ref):
             print(f"[FAIL] {key}: 页数不同")

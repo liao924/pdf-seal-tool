@@ -5,8 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  parsePages, pageGroups, pageSide, planPlacement, toDrawParams, stripEdges,
-  outputName, stampPdf, MM,
+  parsePages, pageGroups, pageSide, planPlacement, placementRect, toDrawParams,
+  stripEdges, outputName, stampPdf, MM,
 } from '../docs/seal-core.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -61,6 +61,21 @@ test('planPlacement 位置与 Python 算法一致', () => {
   const rot = planPlacement(cfg, { width: 595, height: 842, rotation: 90 }, 0, 1, 160, 160);
   assert.ok(Math.abs(rot.vx - (842 - seal)) < 1e-9);
   assert.ok(Math.abs(rot.vy - (595 - seal) / 2) < 1e-9);
+});
+
+test('placementRect 按中心点比例和毫米宽度计算视觉矩形', () => {
+  const r = placementRect({ width: 500, height: 800, rotation: 0 },
+    { x: 0.5, y: 0.25, width: 40 }, 200, 80);
+  const w = 40 * MM, h = w * 80 / 200;
+  assert.ok(Math.abs(r.vx - (250 - w / 2)) < 1e-9);
+  assert.ok(Math.abs(r.vy - (200 - h / 2)) < 1e-9);
+  assert.ok(Math.abs(r.vw - w) < 1e-9);
+  assert.ok(Math.abs(r.vh - h) < 1e-9);
+  // 旋转 90 度：视觉宽高互换
+  const rot = placementRect({ width: 500, height: 800, rotation: 90 },
+    { x: 0.5, y: 0.5, width: 40 }, 200, 80);
+  assert.ok(Math.abs(rot.vx - (400 - w / 2)) < 1e-9);
+  assert.ok(Math.abs(rot.vy - (250 - h / 2)) < 1e-9);
 });
 
 test('toDrawParams 覆盖 0/90/180/270', () => {
@@ -125,6 +140,19 @@ test('stampPdf 生成样例供 Python 渲染核对', async () => {
     const check = await PDFDocument.load(out);
     assert.equal(check.getPageCount(), src.length);
   }
+  // 单页签章/签名：不盖骑缝章，只按位置贴图（含旋转页、同页多枚）
+  const srcD = await makeSourcePdf([0, 90, 180, 270]);
+  fs.writeFileSync(path.join(outDir, 'src_D.pdf'), srcD);
+  const placements = [
+    { page: 0, x: 0.3, y: 0.3, width: 40 },
+    { page: 0, x: 0.7, y: 0.65, width: 25 },
+    { page: 1, x: 0.5, y: 0.5, width: 50 },
+    { page: 2, x: 0.7, y: 0.7, width: 30 },
+    { page: 3, x: 0.2, y: 0.8, width: 45 },
+  ].map((p) => ({ ...p, png: sealBytes, w: 160, h: 160 }));
+  const outD = await stampPdf(srcD, { placements }, { PDFLib });
+  fs.writeFileSync(path.join(outDir, 'out_D.pdf'), outD);
+  assert.equal((await PDFDocument.load(outD)).getPageCount(), 4);
   // 加密 PDF 友好报错
   const encBytes = new Uint8Array(fs.readFileSync(path.join(root, 'tests/fixtures/encrypted.pdf')));
   await assert.rejects(() => stampPdf(encBytes, {}, deps), /加密 PDF/);

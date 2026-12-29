@@ -76,7 +76,7 @@ def main():
             images = sum(len(doc[i].get_images()) for i in range(pages))
         finally:
             doc.close()
-        if pages != 3 or images < 3:
+        if pages != 3 or images < 4:  # 3 条骑缝章 + 1 枚单页签章
             sys.exit(f"GUI 冒烟失败（{label}）：输出异常 "
                      f"pages={pages} images={images}")
         print(f"GUI 冒烟通过（{label}）：{outs[0].name}, {pages} 页, "

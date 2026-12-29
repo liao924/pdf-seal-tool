@@ -42,13 +42,40 @@
   #results .actions { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
   #results .actions a, #results .actions button { flex: 1; min-width: 110px; text-align: center; padding: 9px; border-radius: 9px; border: 1px solid var(--red); background: #fff; color: var(--red); font-size: 14px; text-decoration: none; cursor: pointer; }
   #results .actions a { background: var(--red); color: #fff; }
+  .preview-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .preview-head strong { font-size: 15px; }
+  .tools { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .tool-btn { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fffaf7; color: var(--text); font-size: 13px; cursor: pointer; }
+  .tool-btn.active { background: var(--red); border-color: var(--red); color: #fff; }
+  .sign-row { display: flex; gap: 6px; margin-top: 8px; }
+  .sign-row input { flex: 1; min-width: 0; padding: 8px; border: 1px solid var(--line); border-radius: 8px; font-size: 15px; }
+  .sign-row button { padding: 8px 12px; border: 1px solid var(--red); border-radius: 8px; background: #fff; color: var(--red); font-size: 14px; }
+  .preview-nav { display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+  .preview-nav button { padding: 5px 12px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+  .preview-nav button:disabled { opacity: .4; }
+  #previewWrap { position: relative; margin: 8px auto 0; background: #fff; border: 1px solid var(--line); touch-action: none; user-select: none; overflow: hidden; }
+  #previewCanvas { display: block; width: 100%; height: auto; }
+  #overlay { position: absolute; inset: 0; }
+  .place-item { position: absolute; cursor: grab; touch-action: none; }
+  .place-item img { display: block; width: 100%; height: auto; pointer-events: none; }
+  .place-item.sel { outline: 2px solid #1f6feb; outline-offset: 2px; }
+  .place-props { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; flex-wrap: wrap; }
+  .place-props input { width: 72px; padding: 6px; border: 1px solid var(--line); border-radius: 8px; font-size: 15px; }
+  .place-props button { padding: 6px 10px; border: 1px solid var(--red); border-radius: 8px; background: #fff; color: var(--red); font-size: 13px; }
+  #placeList { margin-top: 6px; }
+  dialog.pad-dialog { border: 0; border-radius: 14px; padding: 14px; width: min(92vw, 580px); }
+  dialog.pad-dialog::backdrop { background: rgba(0, 0, 0, .45); }
+  dialog.pad-dialog canvas { display: block; width: 100%; aspect-ratio: 600 / 220; background: #fff; border: 1px solid var(--line); border-radius: 8px; touch-action: none; margin-top: 8px; }
+  .pad-actions { display: flex; gap: 8px; margin-top: 10px; }
+  .pad-actions button { flex: 1; padding: 10px; border-radius: 9px; border: 1px solid var(--line); background: #fff; font-size: 15px; }
+  .pad-actions button.ok { background: var(--red); border-color: var(--red); color: #fff; font-weight: 600; }
   footer { text-align: center; color: var(--muted); font-size: 12px; padding: 12px; }
 </style>
 </head>
 <body>
 <header>
   <h1>PDF 骑缝章</h1>
-  <p>离线处理 · 文件不上传 · 可添加到主屏幕</p>
+  <p>骑缝章 · 单页签章 · 手写签名 · 离线处理 · 文件不上传</p>
 </header>
 <main>
   <section class="card">
@@ -59,6 +86,39 @@
   <section class="card">
     <label class="file-btn">选择印章图片（透明 PNG 最佳）<input id="sealInput" type="file" accept="image/*" hidden></label>
     <div id="sealInfo" class="hint">未选择印章</div>
+  </section>
+
+  <section class="card" id="previewCard" hidden>
+    <div class="preview-head">
+      <strong>单页签章 / 手写签名</strong>
+      <span class="hint" style="margin:0">位置对所有选中的 PDF 生效</span>
+    </div>
+    <div class="tools">
+      <button id="toolSeal" class="tool-btn" type="button">放置整枚印章</button>
+      <button id="toolSign" class="tool-btn" type="button">手写签名</button>
+      <button id="toolType" class="tool-btn" type="button">输入姓名生成签名</button>
+    </div>
+    <div id="signTypeRow" class="sign-row" hidden>
+      <input id="signName" type="text" maxlength="20" placeholder="输入姓名，如 张三" autocomplete="off">
+      <button id="signGenBtn" type="button">生成手写签名</button>
+    </div>
+    <div class="preview-nav">
+      <button id="prevPage" type="button">◀</button>
+      <span id="pageInfo">第 0 / 0 页</span>
+      <button id="nextPage" type="button">▶</button>
+      <span id="toolHint" class="hint" style="margin:0"></span>
+    </div>
+    <div id="previewWrap" hidden>
+      <canvas id="previewCanvas"></canvas>
+      <div id="overlay"></div>
+    </div>
+    <div id="previewMsg" class="hint">正在加载预览…</div>
+    <div id="placeProps" class="place-props" hidden>
+      <span id="placeLabel"></span>
+      <label>宽度 <input id="placeWidth" type="number" inputmode="decimal" min="5" max="400" step="1"> mm</label>
+      <button id="placeDelete" type="button">删除所选</button>
+    </div>
+    <div id="placeList" class="hint"></div>
   </section>
 
   <section class="card">
@@ -103,11 +163,20 @@
     </details>
   </section>
 
-  <button id="runBtn" class="primary" type="button">开始盖章</button>
+  <button id="runBtn" class="primary" type="button">开始盖章 / 签名</button>
   <div id="status" class="hint" role="status" aria-live="polite"></div>
   <div class="bar" id="bar" hidden><i></i></div>
   <ul id="results"></ul>
 </main>
+<dialog id="signPad" class="pad-dialog">
+  <div><strong>手写签名</strong> <span class="hint" style="margin:0">用手指或鼠标在下方空白处书写</span></div>
+  <canvas id="padCanvas" width="600" height="220"></canvas>
+  <div class="pad-actions">
+    <button id="padClear" type="button">清除</button>
+    <button id="padCancel" type="button">取消</button>
+    <button id="padOk" type="button" class="ok">确定</button>
+  </div>
+</dialog>
 <footer>所有处理均在本机浏览器完成，不会上传任何文件</footer>
 <script src="./vendor/pdf-lib.min.js"></script>
 <script type="module" src="./app.js"></script>

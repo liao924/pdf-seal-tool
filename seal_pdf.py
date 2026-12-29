@@ -20,7 +20,7 @@ import math
 import re
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pymupdf
@@ -48,6 +48,18 @@ class SealSettings:
     duplex: bool = False     # 双面打印：偶数页自动贴到另一侧页边
     on_exists: str = "rename"  # 目标文件已存在：rename 自动重命名 /
                                # overwrite 覆盖 / skip 跳过
+    placements: list = field(default_factory=list)  # 单页签章/签名（Placement）
+
+
+@dataclass
+class Placement:
+    """单页签章 / 签名：把一张图按中心点贴到某一页的视觉坐标上。"""
+    image: object = None      # PIL RGBA 图片
+    page: int = 0             # 0 起始页号
+    x: float = 0.5            # 中心点横向位置（占页面视觉宽度比例 0~1）
+    y: float = 0.5            # 中心点纵向位置（占页面视觉高度比例 0~1）
+    width: float = 40.0       # 宽（mm），高度按图片宽高比
+    kind: str = "seal"        # 'seal' 印章 / 'sign' 签名（仅用于界面展示）
 
 
 class SealSkipped(RuntimeError):
@@ -272,6 +284,46 @@ def make_round_seal(name, subtitle="合同专用章", size=600, color=SEAL_RED,
     return canvas.resize((size, size), Image.LANCZOS)
 
 
+_SIGN_FONT_CANDIDATES = (
+    r"C:\Windows\Fonts\STXINGKA.TTF",   # 华文行楷
+    r"C:\Windows\Fonts\STXINWEI.TTF",   # 华文新魏
+    r"C:\Windows\Fonts\STKAITI.TTF",
+    r"C:\Windows\Fonts\simkai.ttf",     # 楷体
+    r"C:\Windows\Fonts\simfang.ttf",
+    r"C:\Windows\Fonts\simsun.ttc",
+    r"C:\Windows\Fonts\msyh.ttc",
+)
+
+
+def make_text_signature(name, font_path=None, size=220, color=(25, 25, 25)):
+    """把姓名渲染成手写体（行楷/楷体）透明背景签名图（RGBA）。"""
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("签名内容不能为空")
+    if len(name) > 20:
+        raise ValueError("签名内容不能超过 20 个字")
+    if font_path is None:
+        font_path = next((p for p in _SIGN_FONT_CANDIDATES
+                          if Path(p).is_file()), None)
+    n = int(size)
+    if font_path:
+        font = ImageFont.truetype(font_path, n)
+    else:
+        try:
+            font = ImageFont.load_default(n)
+        except Exception:
+            font = ImageFont.load_default()
+    pad = max(8, n // 6)
+    box = ImageDraw.Draw(Image.new("RGBA", (1, 1))).textbbox(
+        (0, 0), name, font=font)
+    w = max(1, box[2] - box[0]) + pad * 2
+    h = max(1, box[3] - box[1]) + pad * 2
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    ImageDraw.Draw(img).text((pad - box[0], pad - box[1]), name, font=font,
+                             fill=tuple(color[:3]) + (255,))
+    return trim_seal(img)
+
+
 def prepare_seal(img, mode="auto", threshold=236, trim=False):
     """按模式处理印章：auto 仅在原图不透明白底时去底；white 强制去白底；
     red 仅保留红色；none 原样返回。trim 为真时再裁掉四周空白。"""
@@ -347,7 +399,7 @@ def output_name(stem, cfg: SealSettings, index=1, seal_name=""):
     tmpl = (cfg.template or "").strip() or ("{name}" + cfg.suffix)
     try:
         built = tmpl.format(name=stem, date=time.strftime("%Y%m%d"),
-                            index=index, seal=Path(seal_name).stem)
+                            index=index, seal=Path(seal_name or "").stem)
     except (KeyError, IndexError, ValueError):
         built = stem + cfg.suffix
     built = sanitize_filename(built)
@@ -393,6 +445,20 @@ def _page_side(cfg: SealSettings, pno):
     return side
 
 
+def place_image(page, png, rect):
+    """在视觉坐标 rect 内贴一张 RGBA PNG；旋转页换算回未旋转坐标并预旋转图片。"""
+    rot = page.rotation % 360
+    if rot:
+        # insert_image 的 rect 用的是未旋转页面坐标：换算回未旋转坐标，
+        # 并把图片逆时针预旋转，抵消页面旋转后印迹保持正立
+        buf = io.BytesIO()
+        Image.open(io.BytesIO(png)).rotate(rot, expand=True).save(buf, format="PNG")
+        page.insert_image(rect * page.derotation_matrix, stream=buf.getvalue(),
+                          overlay=True)
+    else:
+        page.insert_image(rect, stream=png, overlay=True)
+
+
 def place_strip(page, strip, cfg: SealSettings, n_strips, seal_img, side=None):
     """在单页的页边上贴第 i 条骑缝章。"""
     img_w, img_h = seal_img.size
@@ -409,55 +475,95 @@ def place_strip(page, strip, cfg: SealSettings, n_strips, seal_img, side=None):
     else:
         x_edge = pr.x0 + cfg.margin * MM
         rect = pymupdf.Rect(x_edge, top, x_edge + sw, top + seal_h)
+    place_image(page, strip, rect)
 
-    rot = page.rotation % 360
-    if rot:
-        # insert_image 的 rect 用的是未旋转页面坐标：换算回未旋转坐标，
-        # 并把分条图逆时针预旋转，抵消页面旋转后印迹保持正立
-        buf = io.BytesIO()
-        Image.open(io.BytesIO(strip)).rotate(rot, expand=True).save(buf, format="PNG")
-        page.insert_image(rect * page.derotation_matrix, stream=buf.getvalue(),
-                          overlay=True)
-    else:
-        page.insert_image(rect, stream=strip, overlay=True)
+
+def image_png(img):
+    """把 PIL 图片导出为 PNG 字节。"""
+    if img.mode != "RGBA":
+        img = img.convert("RGBA")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def apply_placements(doc, placements, progress=None):
+    """按视觉坐标把单页签章/签名贴到对应页；页码超出总页数的忽略。"""
+    total = len(placements)
+    done = 0
+    for p in placements:
+        if not (0 <= p.page < doc.page_count) or p.image is None:
+            continue
+        page = doc[p.page]
+        pr = page.rect
+        w = p.width * MM
+        h = w * p.image.height / max(1, p.image.width)
+        cx = pr.x0 + pr.width * p.x
+        cy = pr.y0 + pr.height * p.y
+        rect = pymupdf.Rect(cx - w / 2, cy - h / 2,
+                            cx + w / 2, cy + h / 2)
+        place_image(page, image_png(p.image), rect)
+        done += 1
+        if progress:
+            progress(done, total)
+    return done
+
+
+def parse_placement_spec(spec, image):
+    """解析 "页码:X,Y:宽度"（页码 1 起始，X/Y 为中心点比例 0~1，宽为毫米）。"""
+    m = re.fullmatch(r"\s*(\d+)\s*:\s*([0-9.]+)\s*,\s*([0-9.]+)\s*:\s*([0-9.]+)\s*",
+                     str(spec))
+    if not m:
+        raise ValueError(f"位置格式应为 页码:X,Y:宽度（如 1:0.8,0.3:40）：{spec}")
+    page = int(m.group(1))
+    x, y, width = float(m.group(2)), float(m.group(3)), float(m.group(4))
+    if page < 1 or not (0 <= x <= 1) or not (0 <= y <= 1) or width <= 0:
+        raise ValueError(f"签章位置超出范围：{spec}")
+    return Placement(image=image, page=page - 1, x=x, y=y, width=width)
 
 
 def stamp_document(doc, seal_img, cfg: SealSettings, cache=None,
                    progress=None, should_stop=None):
-    """给已打开的文档在所选页上盖章；返回实际处理的页数。"""
-    pages = parse_pages(cfg.pages, doc.page_count)
-    if not pages:
-        raise RuntimeError("没有符合页码范围的页面")
-    total = len(pages)
+    """给已打开的文档盖骑缝章并贴单页签章/签名；返回骑缝章实际处理的页数。"""
     done = 0
-    for group in page_groups(doc.page_count, cfg.group, pages):
-        n = len(group)
-        strips = get_strips(seal_img, n, cfg.reverse, cache)
-        for idx, pno in enumerate(group):
-            if should_stop and should_stop():
-                return done
-            place_strip(doc[pno], strips[idx], cfg, n, seal_img,
-                        side=_page_side(cfg, pno))
-            done += 1
-            if progress:
-                progress(done, total)
+    if seal_img is not None:
+        pages = parse_pages(cfg.pages, doc.page_count)
+        if not pages:
+            raise RuntimeError("没有符合页码范围的页面")
+        total = len(pages)
+        for group in page_groups(doc.page_count, cfg.group, pages):
+            n = len(group)
+            strips = get_strips(seal_img, n, cfg.reverse, cache)
+            for idx, pno in enumerate(group):
+                if should_stop and should_stop():
+                    return done
+                place_strip(doc[pno], strips[idx], cfg, n, seal_img,
+                            side=_page_side(cfg, pno))
+                done += 1
+                if progress:
+                    progress(done, total)
+    if cfg.placements and not (should_stop and should_stop()):
+        apply_placements(doc, cfg.placements)
     return done
 
 
 def stamp_single_page(doc, pno, seal_img, cfg: SealSettings, cache=None):
-    """只给某一页盖章，用于界面预览。"""
-    try:
-        pages = parse_pages(cfg.pages, doc.page_count)
-    except ValueError:
-        return
-    for group in page_groups(doc.page_count, cfg.group, pages):
-        if pno in group:
-            n = len(group)
-            idx = group.index(pno)
-            strips = get_strips(seal_img, n, cfg.reverse, cache)
-            place_strip(doc[pno], strips[idx], cfg, n, seal_img,
-                        side=_page_side(cfg, pno))
-            return
+    """只给某一页盖章/贴签章，用于界面预览。"""
+    if seal_img is not None:
+        try:
+            pages = parse_pages(cfg.pages, doc.page_count)
+        except ValueError:
+            pages = []
+        for group in page_groups(doc.page_count, cfg.group, pages):
+            if pno in group:
+                n = len(group)
+                idx = group.index(pno)
+                strips = get_strips(seal_img, n, cfg.reverse, cache)
+                place_strip(doc[pno], strips[idx], cfg, n, seal_img,
+                            side=_page_side(cfg, pno))
+                break
+    if cfg.placements:
+        apply_placements(doc, [p for p in cfg.placements if p.page == pno])
 
 
 def _next_free_path(out, src_path):
@@ -500,11 +606,15 @@ def stamp_pdf(pdf_path, seal_img, cfg: SealSettings, outdir, cache=None,
                 pass
             else:
                 raise RuntimeError("文件有密码，需要提供密码")
-        expected = len(parse_pages(cfg.pages, doc.page_count))
-        if expected == 0:
-            raise RuntimeError("没有符合页码范围的页面")
+        has_seal = seal_img is not None
+        if has_seal:
+            expected = len(parse_pages(cfg.pages, doc.page_count))
+            if expected == 0:
+                raise RuntimeError("没有符合页码范围的页面")
+        elif not cfg.placements:
+            raise RuntimeError("没有可盖章的内容")
         done = stamp_document(doc, seal_img, cfg, cache, progress, should_stop)
-        if done < expected:
+        if has_seal and done < expected:
             return None
         outdir.mkdir(parents=True, exist_ok=True)
         doc.save(out, garbage=4, deflate=True)
@@ -518,6 +628,12 @@ def main():
         description="批量给 PDF 加盖电子骑缝章（按页数均分印章，逐页贴页边）")
     ap.add_argument("pdf", nargs="*", help="PDF 文件、文件夹或通配符")
     ap.add_argument("-s", "--seal", help="印章图片（推荐透明 PNG）")
+    ap.add_argument("--stamp", action="append", default=[], metavar="图片@页码:X,Y:宽",
+                    help="单页签章/贴签名图片，可重复，如 公章.png@1:0.8,0.3:40"
+                         "（页码从 1 起，X/Y 为中心点占页面宽高比例，宽为毫米）")
+    ap.add_argument("--sign", action="append", default=[], metavar="姓名@页码:X,Y:宽",
+                    help="用行楷/楷体生成手写体文本签名并贴到指定位置，可重复")
+    ap.add_argument("--sign-font", help="--sign 使用的手写体字体文件")
     ap.add_argument("--make-seal", metavar="名称",
                     help="不处理 PDF，而是生成一枚圆形电子印章 PNG 后退出")
     ap.add_argument("--make-seal-out", default="印章.png",
@@ -537,7 +653,8 @@ def main():
                     help="每多少页为一组（0=整份文件一组）")
     ap.add_argument("--reverse", action="store_true", help="反转印章分条顺序")
     ap.add_argument("--opacity", type=float, default=1.0, help="不透明度 0~1")
-    ap.add_argument("--suffix", default="_骑缝章", help="输出文件名后缀")
+    ap.add_argument("--suffix", default=None,
+                    help="输出文件名后缀（默认 _骑缝章；只签章不盖骑缝章时为 _已签章）")
     ap.add_argument("--name-template", default="",
                     help="输出文件名模板，占位符 {name} {date} {index} {seal}")
     ap.add_argument("--remove-bg", choices=["auto", "white", "red", "none"],
@@ -578,23 +695,46 @@ def main():
 
     if not args.pdf:
         ap.error("需要提供 PDF 文件（或使用 --make-seal 生成印章）")
-    if not args.seal:
-        ap.error("需要提供印章图片 -s/--seal（或使用 --make-seal 生成印章）")
+    if not args.seal and not args.stamp and not args.sign:
+        ap.error("需要 -s/--seal 骑缝章图片，或用 --stamp / --sign 单页签章")
 
+    placements = []
+    try:
+        for arg in args.stamp:
+            if "@" not in arg:
+                raise ValueError(f"--stamp 格式应为 图片@页码:X,Y:宽度：{arg}")
+            path, spec = arg.rsplit("@", 1)
+            img = prepare_seal(load_seal(path), mode=args.remove_bg,
+                               trim=args.trim)
+            placements.append(parse_placement_spec(spec, img))
+        for arg in args.sign:
+            if "@" not in arg:
+                raise ValueError(f"--sign 格式应为 姓名@页码:X,Y:宽度：{arg}")
+            text, spec = arg.rsplit("@", 1)
+            img = make_text_signature(text, font_path=args.sign_font)
+            placements.append(parse_placement_spec(spec, img))
+    except Exception as e:
+        sys.exit(f"[失败] {e}")
+
+    seal_img = None
+    if args.seal:
+        seal_img = prepare_seal(load_seal(args.seal), mode=args.remove_bg,
+                                trim=args.trim)
+
+    suffix = args.suffix if args.suffix is not None else (
+        "_骑缝章" if seal_img is not None else "_已签章")
     cfg = SealSettings(side=args.side, size=args.size, margin=args.margin,
                        pos=args.pos, group=args.group, reverse=args.reverse,
                        opacity=max(0.0, min(1.0, args.opacity)),
-                       suffix=args.suffix, template=args.name_template,
+                       suffix=suffix, template=args.name_template,
                        pages=args.pages, duplex=args.duplex,
-                       on_exists=args.on_exists)
+                       on_exists=args.on_exists, placements=placements)
 
     pdfs = collect_pdfs(args.pdf, recursive=args.recursive)
     if not pdfs:
         sys.exit("没有找到可处理的 PDF。")
 
-    seal_img = prepare_seal(load_seal(args.seal), mode=args.remove_bg,
-                            trim=args.trim)
-    if cfg.opacity < 1.0:
+    if seal_img is not None and cfg.opacity < 1.0:
         a = seal_img.getchannel("A").point(lambda v: int(v * cfg.opacity))
         seal_img.putalpha(a)
     base_out = Path(args.outdir) if args.outdir else None
@@ -604,7 +744,7 @@ def main():
         outdir = base_out if base_out else pdf.parent
         try:
             out = stamp_pdf(pdf, seal_img, cfg, outdir, index=i,
-                            seal_name=args.seal, password=args.password,
+                            seal_name=args.seal or "", password=args.password,
                             progress=lambda d, t: print(f"\r  {d}/{t} 页", end=""))
             print()
             if out:

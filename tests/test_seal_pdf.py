@@ -487,5 +487,128 @@ class TestRotatedPages(unittest.TestCase):
                 doc.close()
 
 
+class TestPlacements(unittest.TestCase):
+    def _red_bbox(self, page):
+        pix = page.get_pixmap(dpi=72, alpha=False)
+        xs, ys = [], []
+        for y in range(pix.height):
+            for x in range(pix.width):
+                r, g, b = pix.pixel(x, y)[:3]
+                if r > 150 and g < 110 and b < 110:
+                    xs.append(x)
+                    ys.append(y)
+        return (min(xs), min(ys), max(xs), max(ys)) if xs else None
+
+    def test_placement_on_rotated_pages(self):
+        """单页签章在 /Rotate 0/90/180/270 上按视觉中心与宽高比放置且保持正立。"""
+        img = make_seal()  # 200x80，中心红块 100x40
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            name = d / "rot.pdf"
+            doc = pymupdf.open()
+            for rot in (0, 90, 180, 270):
+                page = doc.new_page(width=595, height=842)
+                page.set_rotation(rot)
+            doc.save(name)
+            doc.close()
+            pls = [sp.Placement(image=img, page=i, x=0.5, y=0.5, width=100)
+                   for i in range(4)]
+            out = sp.stamp_pdf(name, None,
+                               sp.SealSettings(suffix="_签章", placements=pls),
+                               d / "out")
+            doc = pymupdf.open(out)
+            try:
+                for i, rot in enumerate((0, 90, 180, 270)):
+                    page = doc[i]
+                    self.assertEqual(page.rotation, rot)
+                    bbox = self._red_bbox(page)
+                    self.assertTrue(bbox, f"rot={rot} 页面上没有签章")
+                    x0, y0, x1, y1 = bbox
+                    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+                    self.assertAlmostEqual(cx, page.rect.width / 2, delta=3,
+                                           msg=f"rot={rot} 水平中心不对")
+                    self.assertAlmostEqual(cy, page.rect.height / 2, delta=3,
+                                           msg=f"rot={rot} 垂直中心不对")
+                    # 100mm 宽、200x80 图 → 红块约 141.7 x 56.7 pt
+                    self.assertAlmostEqual(x1 - x0, 100 * sp.MM * 0.5, delta=4,
+                                           msg=f"rot={rot} 宽度/方向不对")
+                    self.assertAlmostEqual(y1 - y0, 100 * sp.MM * 0.2, delta=4,
+                                           msg=f"rot={rot} 高度/方向不对")
+            finally:
+                doc.close()
+
+    def test_placement_skips_missing_page(self):
+        img = make_seal()
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            name = d / "one.pdf"
+            make_pdf(name, pages=1)
+            pls = [sp.Placement(image=img, page=3, x=0.5, y=0.5, width=40)]
+            out = sp.stamp_pdf(name, None,
+                               sp.SealSettings(suffix="_签章", placements=pls),
+                               d / "out")
+            doc = pymupdf.open(out)
+            try:
+                self.assertEqual(doc.page_count, 1)
+                self.assertIsNone(self._red_bbox(doc[0]))
+            finally:
+                doc.close()
+
+    def test_parse_placement_spec(self):
+        img = make_seal()
+        p = sp.parse_placement_spec("2:0.8, 0.3:40", img)
+        self.assertEqual((p.page, p.x, p.y, p.width), (1, 0.8, 0.3, 40.0))
+        for bad in ("2:0.8,0.3", "0:0.5,0.5:40", "1:1.2,0.5:40",
+                    "1:0.5,0.5:0", "x"):
+            with self.assertRaises(ValueError):
+                sp.parse_placement_spec(bad, img)
+
+    def test_make_text_signature(self):
+        img = sp.make_text_signature("张三")
+        self.assertEqual(img.mode, "RGBA")
+        self.assertGreater(img.width, img.height)
+        alpha = img.getchannel("A")
+        self.assertEqual(alpha.getextrema()[1], 255)
+        with self.assertRaises(ValueError):
+            sp.make_text_signature("  ")
+        custom = sp.make_text_signature("李四", font_path=r"C:\Windows\Fonts\simkai.ttf")
+        self.assertGreater(custom.width, 10)
+
+    def test_cli_stamp_and_sign(self):
+        import contextlib
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            make_pdf(d / "a.pdf", pages=1)
+            make_seal().save(d / "seal.png")
+            out_dir = d / "out"
+            argv = sys.argv
+            sys.argv = ["seal_pdf.py", str(d / "a.pdf"), "-o", str(out_dir),
+                        "--stamp", f"{d / 'seal.png'}@1:0.5,0.7:60",
+                        "--sign", "张三@1:0.5,0.3:50"]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    sp.main()
+            finally:
+                sys.argv = argv
+            out = out_dir / "a_已签章.pdf"
+            self.assertTrue(out.is_file())
+            doc = pymupdf.open(out)
+            try:
+                # 印章红块 + 签名黑字都应在第 1 页
+                pix = doc[0].get_pixmap(dpi=72, alpha=False)
+                has_red = has_dark = False
+                for y in range(0, pix.height, 2):
+                    for x in range(0, pix.width, 2):
+                        r, g, b = pix.pixel(x, y)[:3]
+                        if r > 150 and g < 110 and b < 110:
+                            has_red = True
+                        if r < 80 and g < 80 and b < 80:
+                            has_dark = True
+                self.assertTrue(has_red)
+                self.assertTrue(has_dark)
+            finally:
+                doc.close()
+
+
 if __name__ == "__main__":
     unittest.main()

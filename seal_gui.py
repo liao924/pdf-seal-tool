@@ -21,14 +21,14 @@ try:
 except Exception:
     DND = False
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 import seal_pdf
 import update_check
 from seal_pdf import SealSettings
 
 APP_NAME = "PDF 骑缝章"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 BG = "#eef1f5"
 CARD = "#ffffff"
 TEXT = "#202533"
@@ -244,6 +244,15 @@ class App:
         self.strip_cache = {}
         self.sel_idx = 0
         self.page_idx = 0
+        # 单页签章 / 签名
+        self.placements = []
+        self._sel_place = None
+        self._place_mode = None   # 'seal' | 'sign' | None
+        self._sign_btn = "pad"    # 'pad' 手写 / 'type' 输入姓名
+        self._sign_img = None
+        self._preview_geom = None
+        self._drag_place = None
+        self._drag_origin = None
         self.running = False
         self.stop_flag = False
         self.q = queue.Queue()
@@ -658,11 +667,48 @@ class App:
         tk.Label(bar, text="预览", bg=CARD, fg=MUTED,
                  font=FONT).pack(side="right")
 
+        tools = tk.Frame(parent, bg=CARD)
+        tools.pack(fill="x", padx=14, pady=(0, 6))
+
+        def tool_btn(text, cmd):
+            b = tk.Button(tools, text=text, command=cmd, relief="flat",
+                          bg="#f4f6f9", fg=TEXT, activebackground="#e8ecf2",
+                          activeforeground=TEXT, font=FONT, padx=10, pady=4,
+                          bd=0, cursor="hand2")
+            b.pack(side="left", padx=(0, 6))
+            return b
+
+        self.btn_place_seal = tool_btn("放置印章", self.toggle_place_seal)
+        self.btn_place_sign = tool_btn("手写签名", self.open_sign_pad)
+        self.btn_type_sign = tool_btn("输入签名", self.place_typed_sign)
+        tk.Label(tools, text="宽", bg=CARD, fg=MUTED,
+                 font=FONT).pack(side="left", padx=(6, 2))
+        self.v_place_w = tk.StringVar(value="")
+        self.place_w_entry = tk.Entry(tools, textvariable=self.v_place_w,
+                                      width=5, font=FONT, justify="center",
+                                      relief="solid", bd=1,
+                                      highlightthickness=0)
+        self.place_w_entry.pack(side="left")
+        self.place_w_entry.bind("<Return>", self.apply_place_width)
+        self.place_w_entry.bind("<FocusOut>", self.apply_place_width)
+        tk.Label(tools, text="mm", bg=CARD, fg=MUTED,
+                 font=FONT).pack(side="left", padx=(3, 0))
+        self.btn_place_del = tk.Button(
+            tools, text="删除所选", command=self.delete_selected_place,
+            relief="flat", bg="#f4f6f9", fg=ACCENT,
+            activebackground="#e8ecf2", activeforeground=ACCENT, font=FONT,
+            padx=10, pady=4, bd=0, cursor="hand2")
+        self.btn_place_del.pack(side="right")
+        self._sync_place_controls()
+
         wrap = tk.Frame(parent, bg="#dfe3ea")
         wrap.pack(fill="both", expand=True, padx=14, pady=(0, 12))
         self.canvas = tk.Canvas(wrap, bg="#dfe3ea", highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda e: self.schedule_preview())
+        self.canvas.bind("<Button-1>", self._on_canvas_press)
+        self.canvas.bind("<B1-Motion>", self._on_canvas_drag)
+        self.canvas.bind("<ButtonRelease-1>", lambda e: self._on_canvas_release())
 
         self.hint = tk.Label(parent, text="添加 PDF 后在此预览盖章效果",
                              bg=CARD, fg=MUTED, font=FONT)
@@ -1252,9 +1298,245 @@ class App:
             return self._processed(sp)
         return self.current_seal()
 
+    # ---------------- 单页签章 / 手写签名 ----------------
+    def _update_place_ui(self):
+        for btn, on in (
+                (self.btn_place_seal, self._place_mode == "seal"),
+                (self.btn_place_sign,
+                 self._place_mode == "sign" and self._sign_btn == "pad"),
+                (self.btn_type_sign,
+                 self._place_mode == "sign" and self._sign_btn == "type")):
+            btn.config(bg=ACCENT if on else "#f4f6f9",
+                       fg="white" if on else TEXT,
+                       activebackground=ACCENT_DARK if on else "#e8ecf2",
+                       activeforeground="white" if on else TEXT)
+
+    def _sync_place_controls(self):
+        p = self._sel_place
+        has = p is not None and p in self.placements
+        self.place_w_entry.config(state="normal" if has else "disabled")
+        self.btn_place_del.config(state="normal" if has else "disabled")
+        try:
+            focused = self.root.focus_get()
+        except Exception:
+            focused = None
+        if has and focused is not self.place_w_entry:
+            self.v_place_w.set(f"{p.width:g}")
+
+    def toggle_place_seal(self):
+        if self._place_mode == "seal":
+            self._place_mode = None
+            self._update_place_ui()
+            return
+        if not self.pdfs:
+            messagebox.showinfo("提示", "请先添加要处理的 PDF 文件。")
+            return
+        if not self.seal_path and not self.seal_assign:
+            messagebox.showinfo("提示", "请先选择印章图片。")
+            return
+        self._place_mode = "seal"
+        self._update_place_ui()
+        self.status.config(text="点击预览页上的位置放置整枚印章，可拖动调整")
+
+    def _accept_sign(self, img, tip, source):
+        self._sign_img = img
+        self._sign_btn = source
+        self._place_mode = "sign"
+        self._update_place_ui()
+        self.status.config(text=tip)
+
+    def open_sign_pad(self):
+        if not self.pdfs:
+            messagebox.showinfo("提示", "请先添加要处理的 PDF 文件。")
+            return
+        win = tk.Toplevel(self.root)
+        win.title("手写签名")
+        win.configure(bg=CARD)
+        win.transient(self.root)
+        win.resizable(False, False)
+        tk.Label(win, text="用鼠标在下方空白处书写姓名", bg=CARD, fg=MUTED,
+                 font=FONT).pack(anchor="w", padx=14, pady=(12, 6))
+        cw, chh = 560, 200
+        pad = tk.Canvas(win, width=cw, height=chh, bg="white",
+                        highlightthickness=1, highlightbackground=LINE,
+                        cursor="pencil")
+        pad.pack(padx=14)
+        strokes = []
+        cur = []
+
+        def down(e):
+            cur.clear()
+            cur.append((e.x, e.y))
+            strokes.append(cur)
+
+        def move(e):
+            if not cur:
+                return
+            cur.append((e.x, e.y))
+            pad.create_line(cur[-2], cur[-1], fill="#141414", width=4,
+                            capstyle="round", joinstyle="round")
+
+        def clear():
+            strokes.clear()
+            cur.clear()
+            pad.delete("all")
+
+        pad.bind("<Button-1>", down)
+        pad.bind("<B1-Motion>", move)
+        pad.bind("<ButtonRelease-1>", lambda e: cur.clear())
+
+        def ok():
+            if not any(len(s) >= 2 for s in strokes):
+                messagebox.showinfo("提示", "请先书写签名。", parent=win)
+                return
+            k = 2
+            img = Image.new("RGBA", (cw * k, chh * k), (0, 0, 0, 0))
+            dr = ImageDraw.Draw(img)
+            for s in strokes:
+                pts = [(x * k, y * k) for x, y in s]
+                if len(pts) == 1:
+                    x, y = pts[0]
+                    dr.ellipse((x - 4, y - 4, x + 4, y + 4),
+                               fill=(20, 20, 20, 255))
+                else:
+                    dr.line(pts, fill=(20, 20, 20, 255), width=8,
+                            joint="curve")
+            img = seal_pdf.trim_seal(img)
+            win.destroy()
+            self._accept_sign(img, "点击预览页上的位置放置签名，可拖动调整", "pad")
+
+        btns = tk.Frame(win, bg=CARD)
+        btns.pack(fill="x", padx=14, pady=12)
+        ttk.Button(btns, text="清除", style="Tool.TButton",
+                   command=clear).pack(side="left")
+        ttk.Button(btns, text="确定", style="Accent.TButton",
+                   command=ok).pack(side="right")
+        ttk.Button(btns, text="取消", style="Tool.TButton",
+                   command=win.destroy).pack(side="right", padx=(0, 8))
+
+    def place_typed_sign(self):
+        if not self.pdfs:
+            messagebox.showinfo("提示", "请先添加要处理的 PDF 文件。")
+            return
+        name = simpledialog.askstring("输入签名", "请输入姓名（行楷/楷体生成手写签名）：",
+                                      parent=self.root)
+        if name is None:
+            return
+        try:
+            img = seal_pdf.make_text_signature(name)
+        except Exception as e:
+            messagebox.showerror("无法生成签名", str(e))
+            return
+        self._accept_sign(img, "签名已生成：点击预览页上的位置放置", "type")
+
+    def _place_bbox(self, p):
+        g = self._preview_geom
+        if not g or p.page != self.page_idx:
+            return None
+        scale = g["w"] / g["page_w"]
+        w = p.width * seal_pdf.MM * scale
+        h = w * p.image.height / max(1, p.image.width)
+        cx = g["x0"] + p.x * g["w"]
+        cy = g["y0"] + p.y * g["h"]
+        return (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
+
+    def _on_canvas_press(self, e):
+        g = self._preview_geom
+        if not g:
+            return
+        hit = None
+        for p in reversed(self.placements):
+            b = self._place_bbox(p)
+            if b and b[0] <= e.x <= b[2] and b[1] <= e.y <= b[3]:
+                hit = p
+                break
+        if hit is not None:
+            self._sel_place = hit
+            self._drag_place = hit
+            self._drag_origin = (e.x, e.y, hit.x, hit.y)
+            self.render_preview()
+            return
+        if self._place_mode is None:
+            if self._sel_place is not None:
+                self._sel_place = None
+                self.render_preview()
+            return
+        fx = (e.x - g["x0"]) / g["w"]
+        fy = (e.y - g["y0"]) / g["h"]
+        if not (0 <= fx <= 1 and 0 <= fy <= 1):
+            self.status.config(text="请点击页面内的位置")
+            return
+        if self._place_mode == "seal":
+            pdf = self.pdfs[min(self.sel_idx, len(self.pdfs) - 1)]
+            img = self.seal_for(pdf)
+            if img is None:
+                messagebox.showinfo("提示", "请先选择印章图片。")
+                return
+            width = max(10.0, self.build_cfg().size)
+            kind = "seal"
+        else:
+            img = self._sign_img
+            if img is None:
+                self.status.config(text="请先手写或输入签名")
+                return
+            width = 45.0
+            kind = "sign"
+        p = seal_pdf.Placement(image=img, page=self.page_idx, x=fx, y=fy,
+                               width=width, kind=kind)
+        self.placements.append(p)
+        self._sel_place = p
+        self.render_preview()
+        self.status.config(text="已放置，可拖动调整位置，或修改宽度后删除")
+
+    def _on_canvas_drag(self, e):
+        g = self._preview_geom
+        if not self._drag_place or not self._drag_origin or not g:
+            return
+        ox, oy, px, py = self._drag_origin
+        p = self._drag_place
+        p.x = min(1.0, max(0.0, px + (e.x - ox) / g["w"]))
+        p.y = min(1.0, max(0.0, py + (e.y - oy) / g["h"]))
+        self.render_preview()
+
+    def _on_canvas_release(self):
+        self._drag_place = None
+        self._drag_origin = None
+
+    def apply_place_width(self, _=None):
+        p = self._sel_place
+        if p is None or p not in self.placements:
+            return
+        try:
+            v = float(self.v_place_w.get())
+        except ValueError:
+            self.v_place_w.set(f"{p.width:g}")
+            return
+        if not (5 <= v <= 400):
+            self.v_place_w.set(f"{p.width:g}")
+            return
+        if abs(v - p.width) > 1e-9:
+            p.width = v
+            self.render_preview()
+
+    def delete_selected_place(self):
+        p = self._sel_place
+        if p is None or p not in self.placements:
+            return
+        self.placements.remove(p)
+        self._sel_place = None
+        self.render_preview()
+
     # ---------------- 参数 ----------------
     EXISTS_MODES = {"自动重命名": "rename", "直接覆盖": "overwrite",
                     "跳过": "skip"}
+
+    def _template_for_run(self):
+        """只贴单页签章/签名而不盖骑缝章时，默认后缀改为 _已签章。"""
+        tmpl = self.v_template.get().strip()
+        if not self.seal_path and not self.seal_assign and tmpl in (
+                "", "{name}_骑缝章", "{name}_骑缝章.pdf"):
+            return "{name}_已签章"
+        return tmpl
 
     def build_cfg(self):
         def num(var, default, cast=float):
@@ -1270,10 +1552,11 @@ class App:
             group=max(0, num(self.v_group, 0, int)),
             reverse=bool(self.v_reverse.get()),
             opacity=min(1.0, max(0.0, float(self.v_opacity.get()))),
-            template=self.v_template.get().strip(),
+            template=self._template_for_run(),
             pages=self.v_pages.get().strip(),
             duplex=bool(self.v_duplex.get()),
             on_exists=self.EXISTS_MODES.get(self.v_exists.get(), "rename"),
+            placements=list(self.placements),
         )
 
     # ---------------- 预览 ----------------
@@ -1286,6 +1569,7 @@ class App:
         self._preview_job = None
         c = self.canvas
         c.delete("all")
+        self._preview_geom = None
         if not self.pdfs:
             self.hint.place(relx=0.5, rely=0.5, anchor="center")
             self.page_lab.config(text="第 0 / 0 页")
@@ -1306,7 +1590,8 @@ class App:
             self.page_idx = max(0, min(self.page_idx, n - 1))
             self.page_lab.config(text=f"第 {self.page_idx + 1} / {n} 页")
             seal = self.seal_for(pdf)
-            if seal:
+            if seal or any(p.page == self.page_idx
+                           for p in self.placements):
                 seal_pdf.stamp_single_page(doc, self.page_idx, seal,
                                            self.build_cfg(), self.strip_cache)
             page = doc[self.page_idx]
@@ -1318,9 +1603,17 @@ class App:
             self._photo = ImageTk.PhotoImage(img)
             x0 = (cw - pix.width) / 2
             y0 = (ch - pix.height) / 2
+            self._preview_geom = {"x0": x0, "y0": y0, "w": pix.width,
+                                  "h": pix.height, "page_w": page.rect.width,
+                                  "page_h": page.rect.height}
             c.create_rectangle(x0 - 1, y0 - 1, x0 + pix.width + 1,
                                y0 + pix.height + 1, outline="#c3c9d4")
             c.create_image(x0, y0, image=self._photo, anchor="nw")
+            b = self._place_bbox(self._sel_place) \
+                if self._sel_place in self.placements else None
+            if b:
+                c.create_rectangle(*b, outline="#1f6feb", width=2)
+            self._sync_place_controls()
         except Exception:
             traceback.print_exc()
             self._preview_error("预览失败")
@@ -1328,6 +1621,7 @@ class App:
             doc.close()
 
     def _preview_error(self, msg):
+        self._preview_geom = None
         self.canvas.delete("all")
         self.page_lab.config(text="第 0 / 0 页")
         self.hint.config(text=msg)
@@ -1342,8 +1636,11 @@ class App:
         if not self.pdfs:
             messagebox.showinfo("提示", "请先添加要处理的 PDF 文件。")
             return
-        if not self.seal_path and not self.seal_assign:
-            messagebox.showinfo("提示", "请先选择印章图片。")
+        if not self.seal_path and not self.seal_assign \
+                and not self.placements:
+            messagebox.showinfo(
+                "提示", "请先选择印章图片，或在预览中用「放置印章 / 手写签名 / "
+                        "输入签名」放置单页签章。")
             return
         if self.v_custom_out.get() and not self.v_outdir.get().strip():
             messagebox.showinfo("提示", "请选择输出目录。")
@@ -1382,7 +1679,7 @@ class App:
 
                 try:
                     seal = self.seal_for(pdf)
-                    if seal is None:
+                    if seal is None and not cfg.placements:
                         raise RuntimeError("未选择印章")
                     key = str(Path(pdf).resolve()).lower()
                     password = passwords.get(key)
@@ -1506,6 +1803,7 @@ class App:
          "带打开密码的 PDF 会弹窗询问密码，只在本次运行中记住。"),
         ("③ 调整效果",
          "在左侧设置页码、双面打印、位置、直径、距边、垂直位置等，右侧实时预览；"
+         "预览上方可放置单页印章、手写签名或输入签名，点预览页放置后可拖动；"
          "列表里可按住拖动调整顺序，也可为单个文件指定印章。"),
         ("④ 开始盖章",
          "点右下角「开始盖章」，默认输出到每个 PDF 所在文件夹；"
@@ -1718,6 +2016,10 @@ def main():
                 root.update()
                 if not (app.seal_img and app.pdfs):
                     raise RuntimeError("未加载到印章或 PDF 示例")
+                # 顺带验证单页签章：第 2 页居中放一枚
+                app.placements.append(seal_pdf.Placement(
+                    image=app.current_seal(), page=1, x=0.5, y=0.5,
+                    width=40, kind="sign"))
                 out = seal_pdf.stamp_pdf(
                     app.pdfs[0], app.current_seal(), app.build_cfg(),
                     folder / "out_gui",

@@ -141,6 +141,28 @@ function finish(canvas, opts) {
   return out;
 }
 
+// 手写体文本签名：优先系统行楷/楷体，没有则退回浏览器手写体/衬线体
+const SIGN_FONTS = '"STXingkai","华文行楷","STKaiti","华文楷体","KaiTi","楷体","Kaiti SC","STKaiti",cursive,serif';
+
+/** 把姓名渲染成透明背景的手写体签名 canvas。 */
+export function makeTextSignature(text) {
+  const name = String(text || '').trim();
+  if (!name) throw new Error('请输入姓名');
+  if ([...name].length > 20) throw new Error('签名内容不能超过 20 个字');
+  const px = 120;
+  const measure = newCanvas(10, 10).getContext('2d');
+  measure.font = `${px}px ${SIGN_FONTS}`;
+  const w = Math.ceil(measure.measureText(name).width) + Math.ceil(px * 0.35);
+  const h = Math.ceil(px * 1.5);
+  const c = newCanvas(w, Math.ceil(h));
+  const ctx = c.getContext('2d');
+  ctx.font = `${px}px ${SIGN_FONTS}`;
+  ctx.fillStyle = 'rgb(25,25,25)';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(name, Math.ceil(px * 0.15), h / 2);
+  return trimSeal(c);
+}
+
 function canvasToPng(canvas) {
   return new Promise((resolve, reject) => {
     canvas.toBlob(async (blob) => {
